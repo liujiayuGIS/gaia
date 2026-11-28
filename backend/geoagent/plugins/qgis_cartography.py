@@ -17,6 +17,7 @@ _FONT_OPTIONS=None
 _BUNDLED_FAMILIES=None
 INK='#293941'
 COLORS=['#edf3db','#c5d9ce','#8db3a4','#527e73','#265047']
+CATEGORIES=['#0b7c75','#c76743','#4675a7','#785623','#8559a6','#667f30','#9c5261','#376477','#687884','#b58224','#5262a2','#475b45']
 TERRAIN=['#536d50','#829e69','#bacb92','#e3d5a3','#c1a781','#aa8978','#d3c6bb','#f8f6f0']
 
 
@@ -82,7 +83,7 @@ def apply_scale_style(item,spec):
     item.setUnits(Qgis.DistanceUnit.Kilometers if units=='km' else Qgis.DistanceUnit.Meters)
     item.setUnitLabel(units);item.setUnitsPerSegment(meters/(1000 if units=='km' else 1))
     item.setNumberOfSegments(int(spec.get('scale_segments',STYLE_CONFIG.get('scale_segments',2))))
-    item.setFont(font(spec.get('font_size',7),spec.get('font_family'),spec.get('font_weight',400)))
+    item.setFont(font(spec.get('font_size',item.font().pointSizeF()),spec.get('font_family'),spec.get('font_weight',400)))
     numeric=QgsBasicNumericFormat();numeric.setShowThousandsSeparator(False);numeric.setNumberDecimalPlaces(2);numeric.setShowTrailingZeros(False)
     item.setNumericFormat(numeric)
     if 'color' in spec:
@@ -92,10 +93,10 @@ def apply_scale_style(item,spec):
 
 
 def apply_legend_style(item,spec):
-    size=spec.get('font_size',8)
+    size=spec.get('font_size',item.styleFont(QgsLegendStyle.SymbolLabel).pointSizeF())
     for component,points in [(QgsLegendStyle.Title,size+2),(QgsLegendStyle.SymbolLabel,size),(QgsLegendStyle.Subgroup,size)]:
         item.setStyleFont(component,font(points,spec.get('font_family'),spec.get('font_weight',400)))
-    item.setColumnCount(int(spec.get('legend_columns',1)))
+    item.setColumnCount(int(spec.get('legend_columns',item.columnCount())))
     if 'color' in spec:item.setFontColor(QColor(spec['color']))
 
 
@@ -117,26 +118,50 @@ def labels(layer,key,size=8,line=False):
     layer.setLabeling(QgsVectorLayerSimpleLabeling(settings));layer.setLabelsEnabled(True)
 
 
-def vector_style(layer,meta):
+def vector_symbol(layer,color):
+    if layer.geometryType()==Qgis.GeometryType.Polygon:
+        return QgsFillSymbol.createSimple({'color':color,'outline_color':'#fffefa','outline_width':'.18'})
+    if layer.geometryType()==Qgis.GeometryType.Line:
+        return QgsLineSymbol.createSimple({'line_color':color,'line_width':'.28'})
+    return QgsMarkerSymbol.createSimple({'color':color,'outline_color':'white','size':'2.0'})
+
+
+def vector_style(layer,meta,breaks=None):
     style=meta.get('style',{});field=style.get('field');color=style.get('color','#467e74')
-    if meta.get('qml'):
+    index=layer.fields().indexFromName(field) if field else -1
+    numeric=index>=0 and layer.fields()[index].isNumeric()
+    if breaks and not numeric:raise ValueError('固定分级断点需绑定已有数值字段：'+layer.name())
+    if meta.get('qml') and not breaks:
         layer.loadNamedStyle(meta['qml'])
-    elif field and field in layer.fields().names() and layer.geometryType()==Qgis.GeometryType.Polygon:
-        renderer=QgsGraduatedSymbolRenderer();renderer.setClassAttribute(field)
-        renderer.setClassificationMethod(QgsClassificationQuantile());renderer.updateClasses(layer,5)
+    elif index>=0 and not breaks and (style.get('classification')=='categorical' or not numeric):
+        unique=layer.uniqueValues(index)
+        values=sorted((x for x in unique if not QgsVariantUtils.isNull(x)),key=str)
+        categories=[QgsRendererCategory(value,vector_symbol(layer,CATEGORIES[i]),str(value)) for i,value in enumerate(values[:len(CATEGORIES)])]
+        if len(values)>len(CATEGORIES) or len(values)!=len(unique):
+            categories.append(QgsRendererCategory(None,vector_symbol(layer,'#a4afb3'),'其他 / 无值' if len(values)>len(CATEGORIES) else '无值'))
+        layer.setRenderer(QgsCategorizedSymbolRenderer(field,categories))
+    elif numeric:
+        if breaks:
+            lo,hi=layer.minimumValue(index),layer.maximumValue(index)
+            if layer.featureCount() and (not QgsVariantUtils.isNull(lo) and lo<breaks[0] or not QgsVariantUtils.isNull(hi) and hi>breaks[-1]):
+                raise ValueError('固定断点未覆盖图层字段范围：'+layer.name())
+            palette=['#f1f3de','#dce8cb','#b6d1bb','#8db3a4','#63938a','#406e66','#265047']
+            ranges=[]
+            for i,(lower,upper) in enumerate(zip(breaks,breaks[1:])):
+                shade=palette[round(i*6/max(1,len(breaks)-2))]
+                ranges.append(QgsRendererRange(lower,upper,vector_symbol(layer,shade),f'{lower:g} – {upper:g}'))
+            renderer=QgsGraduatedSymbolRenderer(field,ranges)
+        else:
+            renderer=QgsGraduatedSymbolRenderer();renderer.setClassAttribute(field)
+            renderer.setClassificationMethod(QgsClassificationQuantile());renderer.updateClasses(layer,5)
         renderer.setLabelFormat(QgsRendererRangeLabelFormat('%1 - %2',0))
-        for i,r in enumerate(renderer.ranges()):
-            symbol=QgsFillSymbol.createSimple({'color':COLORS[min(i,4)],'outline_color':'#fffefa','outline_width':'.18'})
-            renderer.updateRangeSymbol(i,symbol)
-            renderer.updateRangeLabel(i,f'{r.lowerValue():,.0f} - {r.upperValue():,.0f}')
+        if not breaks:
+            for i,r in enumerate(renderer.ranges()):
+                renderer.updateRangeSymbol(i,vector_symbol(layer,COLORS[min(i,4)]))
+                renderer.updateRangeLabel(i,f'{r.lowerValue():g} – {r.upperValue():g}')
         layer.setRenderer(renderer)
     else:
-        if layer.geometryType()==Qgis.GeometryType.Polygon:
-            symbol=QgsFillSymbol.createSimple({'color':color,'outline_color':'#fffefa','outline_width':'.18'})
-        elif layer.geometryType()==Qgis.GeometryType.Line:
-            symbol=QgsLineSymbol.createSimple({'line_color':color,'line_width':'.25'})
-        else:symbol=QgsMarkerSymbol.createSimple({'color':color,'outline_color':'white','size':'2.0'})
-        layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+        layer.setRenderer(QgsSingleSymbolRenderer(vector_symbol(layer,color)))
     layer.setOpacity(float(style.get('opacity',1)))
     key=next((x for x in ('name','NAME','Name') if x in layer.fields().names()),None)
     if key and style.get('labels',False):labels(layer,key)
@@ -193,15 +218,26 @@ def execute(request):
                 metadata.append({'backend_id':reverse.get(layer.id(),layer.id()),'style_path':str(style),
                                  'visible':project.layerTreeRoot().findLayer(layer.id()).isVisible()})
         return {'outputs':outputs,'layer_metadata':metadata,'qgis_version':Qgis.QGIS_VERSION}
-    config=request['layout'];STYLE_CONFIG=config;paper=config.get('paper','A4');landscape=config.get('orientation','landscape')=='landscape'
+    config=request['layout'];STYLE_CONFIG=config
+    operation=request['operation']
+    legacy_request='page_mm' not in request
+    save_project=operation in ('project','template') or request.get('include_project',legacy_request)
     folder=out/'project';data=folder/'data';styles=folder/'styles'
-    data.mkdir(parents=True,exist_ok=True);styles.mkdir(exist_ok=True)
+    if save_project:data.mkdir(parents=True,exist_ok=True);styles.mkdir(exist_ok=True)
+    else:folder.mkdir(exist_ok=True)
     loaded={};original={};bindings={}
+    map_ids=request.get('map_layers',[])
+    if legacy_request and config.get('focus_layer_id'):
+        map_ids=[config['focus_layer_id']]
+    comparison_id=config.get('comparison_layer_id')
     for meta in request.get('layers',[]):
-        source=Path(meta['path']);target=data/source.name;shutil.copy2(source,target)
+        source=Path(meta['path']);target=source
+        if save_project:
+            target=data/source.name;shutil.copy2(source,target)
         layer=QgsRasterLayer(str(target),meta['name']) if meta.get('kind')=='raster' else QgsVectorLayer(str(target),meta['name'],'ogr')
         if not layer.isValid():raise ValueError('QGIS 图层失效：'+meta['name'])
-        if isinstance(layer,QgsVectorLayer):vector_style(layer,meta)
+        if isinstance(layer,QgsVectorLayer):
+            vector_style(layer,meta,config.get('class_breaks') if meta['id'] in map_ids[:1] or meta['id']==comparison_id else None)
         project.addMapLayer(layer);loaded[meta['id']]=layer;original[meta['id']]=meta;bindings[meta['id']]=layer.id()
     # QGIS inserts new tree nodes at the top; restore the workspace's explicit stack.
     root=project.layerTreeRoot()
@@ -210,8 +246,7 @@ def execute(request):
         root.removeChildNode(node);root.addChildNode(clone)
         clone.setItemVisibilityChecked(meta['style'].get('visible',True))
     focus_id=config.get('focus_layer_id')
-    candidates=[loaded[x] for x in request.get('map_layers',[]) if x in loaded]
-    if focus_id and focus_id in loaded:candidates=[loaded[focus_id]]
+    candidates=[loaded[x] for x in map_ids if x in loaded]
     if not candidates:raise ValueError('请先选择有效的制图图层。')
     focus=candidates[0]
     crs=QgsCoordinateReferenceSystem(config.get('map_crs') or focus.crs().authid() or 'EPSG:3857')
@@ -225,7 +260,7 @@ def execute(request):
         shade.setRenderer(QgsHillshadeRenderer(shade.dataProvider(),1,315,45));shade.setBlendMode(QPainter.CompositionMode_Multiply);shade.setOpacity(.4)
         shade.setCustomProperty('gaia/legend_exempt_reason','地形阴影仅用于明暗塑形，无独立定量图例。')
         project.addMapLayer(shade)
-        contour_path=data/'contours.gpkg'
+        contour_path=(data if save_project else folder)/'contours.gpkg'
         processing.run('gdal:contour',{'INPUT':focus.source(),'BAND':1,'INTERVAL':float(config.get('contour_interval',200)),
               'FIELD_NAME':'ELEV','CREATE_3D':False,'IGNORE_NODATA':False,'OFFSET':0,'OUTPUT':str(contour_path)})
         contour=QgsVectorLayer(str(contour_path),f"等高线 · {float(config.get('contour_interval',200)):g} m",'ogr')
@@ -234,30 +269,77 @@ def execute(request):
         labels(contour,'ELEV',7,True);project.addMapLayer(contour)
         main_layers=([contour] if config.get('terrain_contours',True) else [])+([shade] if config.get('terrain_hillshade',True) else [])+[focus]
     layout=QgsPrintLayout(project);layout.initializeDefaults();layout.setName(config.get('title','Map'))
-    layout.pageCollection().pages()[0].setPageSize(paper,QgsLayoutItemPage.Landscape if landscape else QgsLayoutItemPage.Portrait)
-    width=layout.pageCollection().pages()[0].pageSize().width();height=layout.pageCollection().pages()[0].pageSize().height()
+    page=layout.pageCollection().pages()[0]
+    if legacy_request:
+        page.setPageSize(config.get('paper','A4'),
+                         QgsLayoutItemPage.Portrait if config.get('orientation')=='portrait' else QgsLayoutItemPage.Landscape)
+    else:
+        page.setPageSize(QgsLayoutSize(*request['page_mm']))
+    width,height=page.pageSize().width(),page.pageSize().height()
     sx,sy=width/297,height/210
+    compact=config.get('paper')=='custom';summary=config.get('summary_text','')
+    comparison=loaded.get(comparison_id)
+    if comparison and config.get('template')!='standard':raise ValueError('双图对照使用通用地图模板。')
+    if comparison and config.get('context_layer_id'):raise ValueError('双图对照需要使用位置插图占用的版面，请先关闭插图。')
+    if config.get('class_breaks') and any(isinstance(x,QgsRasterLayer) for x in [focus,comparison]):
+        raise ValueError('固定分级断点需要矢量图层的数值属性。')
+    margin=max(4,min(15,width*.05));small=width<120
+    title_size=11 if small else 16 if compact and width<220 else 20
+    text_size=7 if small else 8 if compact else 9
+    header=margin+(16 if small else 23)+(6 if summary else 0)
+    footer=margin+(10 if small else 13)
+    has_inset=bool(config.get('context_layer_id'))
+    outside=config.get('legend_position')=='outside-right' and config.get('legend',True)
+    reserve_bottom=config.get('legend',True) and (bool(comparison) or compact and small and outside)
     main=QgsLayoutItemMap(layout);main.setId('main_map');layout.addLayoutItem(main)
-    main.attemptMove(QgsLayoutPoint((32 if config.get('template')=='terrain' else 15)*sx,43*sy))
-    main.attemptResize(QgsLayoutSize((150 if config.get('template')=='terrain' else 202)*sx,145*sy))
+    if compact or comparison or summary:
+        reserved=width*.26 if outside and not reserve_bottom or has_inset else 0
+        body_width=width-2*margin-reserved
+        map_width=(body_width-6)/2 if comparison else body_width
+        map_height=height-header-footer-(21 if reserve_bottom else 0)
+        if map_height<15:raise ValueError('纸张高度不足，请增大图幅或隐藏摘要/图例。')
+        main.attemptMove(QgsLayoutPoint(margin,header));main.attemptResize(QgsLayoutSize(map_width,map_height))
+    else:
+        main.attemptMove(QgsLayoutPoint((32 if config.get('template')=='terrain' else 15)*sx,43*sy))
+        main.attemptResize(QgsLayoutSize((150 if config.get('template')=='terrain' else 202)*sx,145*sy))
     main.setCrs(crs);main.setLayers(main_layers);main.setKeepLayerSet(True)
     extent=QgsRectangle()
-    for layer in candidates:
+    for layer in candidates+([comparison] if comparison else []):
         rectangle=QgsCoordinateTransform(layer.crs(),crs,project).transformBoundingBox(layer.extent())
         extent.combineExtentWith(rectangle)
     if config.get('extent'):
         extent=QgsCoordinateTransform(QgsCoordinateReferenceSystem(4326),crs,project).transformBoundingBox(QgsRectangle(*config['extent']))
+    elif extent.isEmpty():
+        center=extent.center()
+        half=.001 if crs.isGeographic() else 60
+        extent=QgsRectangle(center.x()-max(half,extent.width()/2),center.y()-max(half,extent.height()/2),
+                            center.x()+max(half,extent.width()/2),center.y()+max(half,extent.height()/2))
     extent.scale(1.04);main.zoomToExtent(extent);main.setFrameEnabled(True);main.setFrameStrokeColor(QColor('#b5c4c7'))
-    main.setBackgroundColor(QColor('#e5edf1'))
-    add_label(layout,'title',config.get('title','地图'),14*sx,12*sy,269*sx,14*sy,20)
-    add_label(layout,'subtitle',config.get('subtitle',''),14*sx,28*sy,269*sx,10*sy,9,'#64757c')
-    add_label(layout,'source',config.get('source_note',''),14*sx,194*sy,269*sx,12*sy,7,'#64757c')
-    if config.get('legend',True):
-        legend=QgsLayoutItemLegend(layout);legend.setId('legend');legend.setTitle(config.get('legend_title') or focus.name())
-        legend.setLinkedMap(main);legend.setAutoUpdateModel(False);legend.model().rootGroup().clear()
-        for layer in main_layers:
+    main.setBackgroundColor(QColor('#f3f6f5' if compact else '#e5edf1'))
+    if compact or comparison or summary:
+        line=7 if small else 11
+        add_label(layout,'title',config.get('title','地图'),margin,margin,width-2*margin,line,title_size)
+        add_label(layout,'subtitle',config.get('subtitle',''),margin,margin+line,width-2*margin,5,text_size,'#526871')
+        if summary:add_label(layout,'summary',summary,margin,margin+line+6,width-2*margin,7,text_size,'#37565b')
+        add_label(layout,'source',config.get('source_note',''),margin,height-footer+2,width-2*margin,8,7,'#526871')
+    else:
+        add_label(layout,'title',config.get('title','地图'),14*sx,12*sy,269*sx,14*sy,20)
+        add_label(layout,'subtitle',config.get('subtitle',''),14*sx,28*sy,269*sx,10*sy,9,'#64757c')
+        add_label(layout,'source',config.get('source_note',''),14*sx,194*sy,269*sx,12*sy,7,'#64757c')
+    second=None
+    if comparison:
+        second=QgsLayoutItemMap(layout);second.setId('comparison_map');layout.addLayoutItem(second)
+        second.attemptMove(QgsLayoutPoint(margin+map_width+6,header));second.attemptResize(QgsLayoutSize(map_width,map_height))
+        second.setCrs(crs);second.setLayers([comparison]);second.setKeepLayerSet(True);second.zoomToExtent(extent)
+        second.setFrameEnabled(True);second.setFrameStrokeColor(QColor('#b5c4c7'));second.setBackgroundColor(main.backgroundColor())
+    def make_legend(id,map_item,map_layers):
+        primary=map_layers[0]
+        legend=QgsLayoutItemLegend(layout);legend.setId(id)
+        legend.setTitle((config.get('legend_title') if id=='legend' else None) or primary.name())
+        legend.setLinkedMap(map_item);legend.setAutoUpdateModel(False);legend.model().rootGroup().clear()
+        for layer in map_layers:
             if not layer.customProperty('gaia/legend_exempt_reason',''):legend.model().rootGroup().addLayer(layer)
-        if len(main_layers)==1:QgsLegendRenderer.setNodeLegendStyle(legend.model().rootGroup().findLayer(focus.id()),QgsLegendStyle.Hidden)
+        if len(map_layers)==1:QgsLegendRenderer.setNodeLegendStyle(legend.model().rootGroup().findLayer(primary.id()),QgsLegendStyle.Hidden)
         if config.get('template')=='terrain':
             node=legend.model().rootGroup().findLayer(focus.id())
             QgsLegendRenderer.setNodeLegendStyle(node,QgsLegendStyle.Hidden)
@@ -265,23 +347,42 @@ def execute(request):
             for i,entry in enumerate(legend.model().layerLegendNodes(node)):
                 if isinstance(entry,QgsColorRampLegendNode):QgsMapLayerLegendUtils.setLegendNodeSymbolSize(node,i,QSizeF(5,22))
             legend.model().refreshLayerLegend(node)
-        legend.setStyleFont(QgsLegendStyle.Title,font(10));legend.setStyleFont(QgsLegendStyle.SymbolLabel,font(8));legend.setStyleFont(QgsLegendStyle.Subgroup,font(8))
+        legend_size=7 if small else 8
+        legend.setStyleFont(QgsLegendStyle.Title,font(legend_size+2));legend.setStyleFont(QgsLegendStyle.SymbolLabel,font(legend_size));legend.setStyleFont(QgsLegendStyle.Subgroup,font(legend_size))
+        if compact:
+            legend.setBoxSpace(1);legend.setSymbolHeight(2.4)
+            legend.setStyleMargin(QgsLegendStyle.Title,QgsLegendStyle.Bottom,1)
+            legend.setStyleMargin(QgsLegendStyle.Symbol,QgsLegendStyle.Top,.8)
+            legend.setStyleMargin(QgsLegendStyle.SymbolLabel,QgsLegendStyle.Top,.8)
         layout.addLayoutItem(legend)
-        if config.get('legend_position')=='outside-right':legend.attemptMove(QgsLayoutPoint(229*sx,47*sy))
+        return legend
+    if config.get('legend',True):
+        legend=make_legend('legend',main,main_layers) if len(main_layers)==1 else make_legend('legend',main,[focus]+[x for x in main_layers if x!=focus])
+        if reserve_bottom:
+            legend.attemptMove(QgsLayoutPoint(margin,header+map_height+1))
+            if small and len(main_layers)==1:
+                legend.setColumnCount(2);legend.setSplitLayer(True)
+            if second:
+                other=make_legend('comparison_legend',second,[comparison])
+                other.attemptMove(QgsLayoutPoint(second.pos().x(),header+map_height+1))
+        elif outside:
+            legend.attemptMove(QgsLayoutPoint(main.pos().x()+main.sizeWithUnits().width()+3,main.pos().y()+2))
         else:
             px,py=position(config.get('legend_position','bottom-right'),28,32)
             legend.attemptMove(QgsLayoutPoint(main.pos().x()+main.sizeWithUnits().width()*px/100,main.pos().y()+main.sizeWithUnits().height()*py/100))
     if config.get('north_arrow',True):
         svg=folder/'north.svg';svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="30" height="70" viewBox="0 0 30 70"><text x="15" y="13" text-anchor="middle" font-size="13" font-family="Arial">N</text><path d="M15 20 L5 44 L13 40 L13 66 L17 66 L17 40 L25 44Z" fill="#263b43"/></svg>')
         arrow=QgsLayoutItemPicture(layout);arrow.setId('north_arrow');layout.addLayoutItem(arrow)
-        arrow.attemptResize(QgsLayoutSize(8*sx,19*sy));arrow.setPicturePath(str(svg));arrow.setLinkedMap(main);arrow.setNorthMode(QgsLayoutItemPicture.TrueNorth)
+        arrow.attemptResize(QgsLayoutSize(max(5,8*sx),max(11,19*sy)));arrow.setPicturePath(str(svg));arrow.setLinkedMap(main);arrow.setNorthMode(QgsLayoutItemPicture.TrueNorth)
         px,py=position(config.get('north_position','top-right'),8,20)
         arrow.attemptMove(QgsLayoutPoint(main.pos().x()+main.sizeWithUnits().width()*px/100,main.pos().y()+main.sizeWithUnits().height()*py/100))
     if config.get('scale_bar',True):
         scale=QgsLayoutItemScaleBar(layout);scale.setId('scale_bar');scale.setStyle('Single Box');scale.setLinkedMap(main);scale.applyDefaultSize()
         scale.setUnits(Qgis.DistanceUnit.Kilometers);scale.setUnitLabel('km');scale.setNumberOfSegments(2);scale.setNumberOfSegmentsLeft(0);scale.setFont(font(7))
+        if compact:scale.setHeight(1.4);scale.setBoxContentSpace(.8)
         measure=QgsDistanceArea();measure.setSourceCrs(crs,project.transformContext());measure.setEllipsoid('WGS84')
-        center=extent.center();ground_width=measure.measureLine(QgsPointXY(extent.xMinimum(),center.y()),QgsPointXY(extent.xMaximum(),center.y()))
+        visible_extent=main.extent();center=visible_extent.center()
+        ground_width=measure.measureLine(QgsPointXY(visible_extent.xMinimum(),center.y()),QgsPointXY(visible_extent.xMaximum(),center.y()))
         km=max(ground_width/1000*.10,.000001);power=10**math.floor(math.log10(km));segment=max(x*power for x in [1,2,5] if x*power<=km)
         scale.setUnitsPerSegment(segment);layout.addLayoutItem(scale)
         px,py=position(config.get('scale_position','bottom-left'),25,10)
@@ -315,6 +416,7 @@ def execute(request):
             if backend_id in bindings:xml=xml.replace(old_id,bindings[backend_id])
         document.setContent(xml);rw=QgsReadWriteContext();rw.setPathResolver(QgsPathResolver(str(Path(request['template']['path']).parent/'project.qgz')))
         layout.loadFromTemplate(document,rw,True)
+        layout.pageCollection().pages()[0].setPageSize(QgsLayoutSize(width,height))
         items={x.id():x for x in layout.items() if isinstance(x,QgsLayoutItem) and x.id()}
         if isinstance(items.get('main_map'),QgsLayoutItemMap):items['main_map'].setLayers(main_layers)
     specifications={id:{} for id in items};specifications.update(config.get('items',{}))
@@ -370,32 +472,44 @@ def execute(request):
     layout.refresh()
     # Native legends and scale bars calculate their final bounds during the first paint.
     QgsLayoutExporter(layout).renderPageToImage(0,QSize(),40)
-    project.layoutManager().addLayout(layout)
-    project.setFilePathStorage(Qgis.FilePathType.Relative)
-    project.setCustomVariables({'geoagent_layer_map':json.dumps(bindings),'geoagent_layout':json.dumps(config)})
-    project.viewSettings().setDefaultViewExtent(QgsReferencedRectangle(extent,crs))
-    for backend_id,layer in loaded.items():layer.saveNamedStyle(str(styles/(backend_id+'.qml')))
-    project_path=folder/'project.qgz';project.setFileName(str(project_path))
-    if not project.write():raise ValueError('QGIS 工程保存失败：'+project.error())
-    template=folder/'layout.qpt';layout.saveAsTemplate(str(template),QgsReadWriteContext())
-    bundle=out/'qgis-project.zip'
-    with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED) as archive:
-        for path in folder.rglob('*'):
-            if path.is_file():archive.write(path,str(path.relative_to(folder)))
-    answer={'project':str(project_path),'template':str(template),'bundle':str(bundle),'bindings':bindings,'qgis_version':Qgis.QGIS_VERSION}
+    if not request.get('template'):
+        for id,key,default in [('north_arrow','north_position','top-right'),('scale_bar','scale_position','bottom-left'),
+                               ('legend','legend_position','bottom-right')]:
+            item=items.get(id);corner=config.get(key,default);spec=specifications.get(id,{})
+            if not item or 'x' in spec or 'y' in spec or corner=='outside-right' or (id=='legend' and reserve_bottom):continue
+            rect=main.rect();size=item.sizeWithUnits()
+            gap=2.5
+            x=rect.width()-size.width()-gap if corner.endswith('right') else gap
+            y=rect.height()-size.height()-gap if corner.startswith('bottom') else gap
+            item.attemptMove(QgsLayoutPoint(main.pos().x()+max(gap,x),main.pos().y()+max(gap,y)))
+    answer={'bindings':bindings,'qgis_version':Qgis.QGIS_VERSION}
+    if save_project:
+        project.layoutManager().addLayout(layout)
+        project.setFilePathStorage(Qgis.FilePathType.Relative)
+        project.setCustomVariables({'geoagent_layer_map':json.dumps(bindings),'geoagent_layout':json.dumps(config)})
+        project.viewSettings().setDefaultViewExtent(QgsReferencedRectangle(extent,crs))
+        for backend_id,layer in loaded.items():layer.saveNamedStyle(str(styles/(backend_id+'.qml')))
+        project_path=folder/'project.qgz';project.setFileName(str(project_path))
+        if not project.write():raise ValueError('QGIS 工程保存失败：'+project.error())
+        template=folder/'layout.qpt';layout.saveAsTemplate(str(template),QgsReadWriteContext())
+        bundle=out/'qgis-project.zip'
+        with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED) as archive:
+            for path in folder.rglob('*'):
+                if path.is_file():archive.write(path,str(path.relative_to(folder)))
+        answer.update(project=str(project_path),template=str(template),bundle=str(bundle))
+    if operation=='project' and not legacy_request:return answer
     exporter=QgsLayoutExporter(layout)
-    if request['operation']=='render':
-        fmt=request.get('format','pdf');destination=out/('map.'+fmt)
-        if fmt=='pdf':
-            settings=QgsLayoutExporter.PdfExportSettings();settings.dpi=request.get('dpi',150);result=exporter.exportToPdf(str(destination),settings)
-        elif fmt=='svg':
-            settings=QgsLayoutExporter.SvgExportSettings();settings.dpi=request.get('dpi',150);result=exporter.exportToSvg(str(destination),settings)
-        else:
-            settings=QgsLayoutExporter.ImageExportSettings();settings.dpi=request.get('dpi',150);result=exporter.exportToImage(str(destination),settings)
-        if result!=QgsLayoutExporter.Success:raise ValueError('QGIS 导出失败：'+str(result))
-        answer['rendered_path']=str(destination)
-    from qgis_audit import capture
-    answer['audit']=capture(layout,items,exporter,out,request.get('dpi',150))
+    if operation=='render':
+        renders=[]
+        for fmt in request.get('formats') or [request.get('format','pdf')]:
+            rendered=render_file(exporter,out,fmt,request.get('dpi',150))
+            if request.get('audit',legacy_request):
+                from qgis_audit import capture
+                rendered['audit']=capture(layout,items,exporter,out,request.get('dpi',150),preview=legacy_request or fmt=='svg')
+            renders.append(rendered)
+        if 'formats' in request:answer['renders']=renders
+        else:answer.update(renders[0])
+        if not legacy_request:return answer
     scene=[]
     page=layout.pageCollection().pages()[0]
     page.setVisibility(False)
@@ -428,3 +542,22 @@ def execute(request):
     page.setVisibility(True)
     answer['scene']={'width':width,'height':height,'units':'mm','elements':scene}
     return answer
+
+
+def render_file(exporter,out,fmt,dpi):
+    suffix='jpg' if fmt=='jpeg' else fmt
+    destination=out/('map.'+suffix)
+    if fmt=='pdf':
+        settings=QgsLayoutExporter.PdfExportSettings()
+        settings.textRenderFormat=Qgis.TextRenderFormat.AlwaysText
+        writer=exporter.exportToPdf
+    elif fmt=='svg':
+        settings=QgsLayoutExporter.SvgExportSettings()
+        writer=exporter.exportToSvg
+    else:
+        settings=QgsLayoutExporter.ImageExportSettings()
+        writer=exporter.exportToImage
+    settings.dpi=dpi
+    result=writer(str(destination),settings)
+    if result!=QgsLayoutExporter.Success:raise ValueError(f'QGIS 导出 {fmt.upper()} 失败：{result}')
+    return {'format':fmt,'rendered_path':str(destination)}

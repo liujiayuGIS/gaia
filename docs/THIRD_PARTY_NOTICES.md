@@ -12,6 +12,9 @@ repository visibility and licensing do not replace the licenses of these compone
   licenses; see the package-specific notices and source/recipe references bundled
   under resources/runtime/licenses.
 - conda-pack: BSD-3-Clause, https://github.com/conda/conda-pack
+- Local PDF preview and text readback use pypdfium2 and PDFium. Their distributed
+  notices are included with the Python runtime. Sources:
+  https://github.com/pypdfium2-team/pypdfium2 and https://pdfium.googlesource.com/pdfium/.
 - Electron desktop dependencies: MIT / ISC and their package-specific license files.
 - Frontend Markdown rendering uses react-markdown 10.1.0 and remark-gfm 4.0.1
   (MIT). Sources: https://github.com/remarkjs/react-markdown and

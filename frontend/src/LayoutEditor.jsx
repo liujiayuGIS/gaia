@@ -3,7 +3,7 @@ import {MousePointer2,Move,ZoomIn,ZoomOut,Scan,Undo2,Redo2,Lock,Unlock,Eye,EyeOf
 import {api} from './shared';
 import {ElementStyleControls} from './CartographyStyles';
 
-const labels={main_map:'主地图框',title:'标题',subtitle:'副标题',source:'来源说明',legend:'图例',north_arrow:'指北针',scale_bar:'比例尺',overview_map:'位置插图',overview_title:'插图标题'};
+const labels={main_map:'主地图框',comparison_map:'对照地图框',comparison_legend:'对照图例',summary:'统计摘要',title:'标题',subtitle:'副标题',source:'来源说明',legend:'图例',north_arrow:'指北针',scale_bar:'比例尺',overview_map:'位置插图',overview_title:'插图标题'};
 export function elementLabel(item){return labels[item.id]||item.text?.slice(0,18)||({map:'地图框',label:'文本',legend:'图例',scale:'比例尺',picture:'图片 / 指北针',shape:'图形'}[item.kind])||item.id;}
 
 export default function LayoutEditor({layout,revision,save,onScene,selection,setSelection,command,notice}){

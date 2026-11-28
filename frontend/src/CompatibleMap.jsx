@@ -1,6 +1,7 @@
 import React,{useEffect,useRef} from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import {fieldColors,noValueColor} from './mapSymbols';
 
 const bounds=b=>[[b[1],b[0]],[b[3],b[2]]];
 function tint(color,value,max){
@@ -48,10 +49,11 @@ export default function CompatibleMap({layers,selected,onSelect,fitRef,basemap,b
     }
     if(!renderers.current.has(pane))renderers.current.set(pane,L.canvas({pane,padding:.25}));
     const renderer=renderers.current.get(pane),data=cache.current.get(layer.id),field=layer.style.field;
-    let max=1;if(field)for(const f of data.features)max=Math.max(max,Number(f.properties[field])||0);
-    const paint=f=>field?tint(color,f.properties[field],max):color;
+    const symbols=fieldColors(layer,data.features);
+    const paint=f=>symbols?.categories?(symbols.categories.get(String(f.properties[field]))||noValueColor):
+     symbols&&symbols.min<symbols.max?tint(color,(f.properties[field]??symbols.min)-symbols.min,symbols.max-symbols.min):color;
     const geo=L.geoJSON(data,{pane,renderer,
-     style:f=>{const point=f.geometry?.type.includes('Point');return {color:point?'white':color,weight:point?1.3:selected===layer.id?2.2:1.1,opacity:opacity??1,fillColor:paint(f),fillOpacity:opacity??(point?1:.25)}},
+     style:f=>{const point=f.geometry?.type.includes('Point');return {color:point?'white':paint(f),weight:point?1.3:selected===layer.id?2.2:1.1,opacity:opacity??1,fillColor:paint(f),fillOpacity:opacity??(point?1:.25)}},
      pointToLayer:(f,latlng)=>L.circleMarker(latlng,{pane,renderer,radius:layer.name.includes('站')?7:4.5,color:'white',weight:1.3,fillColor:paint(f),fillOpacity:opacity??1}),
      onEachFeature:(f,item)=>{
       item.on('click',()=>callbacks.current.onSelect?.(layer.id));

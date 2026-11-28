@@ -49,7 +49,7 @@ def validate_collection(data, source_crs='EPSG:4326'):
     return {'type': 'FeatureCollection', 'features': output}
 
 
-def import_bytes(filename, content, source_crs):
+def read_collection(filename, content, source_crs):
     text = content.decode('utf-8-sig')
     if filename.lower().endswith('.csv'):
         reader = csv.DictReader(io.StringIO(text))
@@ -66,10 +66,14 @@ def import_bytes(filename, content, source_crs):
         data = {'type': 'FeatureCollection', 'features': fs}
     else:
         data = json.loads(text)
-        declared = (data.get('crs') or {}).get('properties', {}).get('name')
+        declared = (data.get('crs') or {}).get('properties', {}).get('name') if isinstance(data,dict) else None
         if declared and CRS.from_user_input(declared) != CRS.from_user_input(source_crs):
             raise ValueError('文件声明的坐标系与选择不一致，请按文件实际坐标系重新导入。')
-    return validate_collection(data, source_crs)
+    return data
+
+
+def import_bytes(filename, content, source_crs):
+    return validate_collection(read_collection(filename,content,source_crs),source_crs)
 
 
 def inspect(store, layer_id):

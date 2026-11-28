@@ -4,7 +4,7 @@ import numpy as np
 from pyproj import CRS
 from shapely.geometry import Point, LineString
 from shapely.ops import unary_union
-from .formats import frame, raster_path
+from .formats import frame, raster_path, vector_path
 from .spatial_contracts import report, check, family, SpatialContext
 
 MAX_FEATURES=100000
@@ -18,8 +18,8 @@ def incomplete(r, message):
 
 def vectors(store,id,crs=None):
     # The web GeoJSON is WGS84; analysis/verification must retain native coordinates.
-    path=store.root/'layers'/(id+'.gpkg')
-    if path.is_file():
+    path=vector_path(store,id)
+    if path.suffix=='.gpkg':
         import geopandas as gpd
         value=gpd.read_file(path,engine='pyogrio')
     else:value=frame(store,id)
@@ -87,31 +87,48 @@ def validate_counts(store,a,b,output,args,ctx,r):
         r['metrics']={'unique_points_in_union':unique,'per_region_sum':sum(counts),'sum_is_unique_total':False}
 
 
-def validate_buffer(store,source,output,distance,r,op):
+def validate_buffer(store,source,output,distance,r,op,native=False):
     src=vectors(store,source);out=vectors(store,output)
     if op not in ('buffer','buffer_points') or not src.geom_type.eq('Point').all():
         incomplete(r,'距离独立抽查目前覆盖点缓冲；线/面缓冲、简化未作边界距离证明。');return
     if len(src)!=len(out):
         incomplete(r,'融合缓冲区无法逐点配对，本版未执行独立距离核验。');return
     indices=np.unique(np.linspace(0,len(src)-1,min(len(src),50),dtype=int)) if len(src) else []
-    max_error=0.;checked=0
+    max_error=0.;checked=0;unmatched=[];used=set()
     from pyproj import Geod
     geod=Geod(ellps='WGS84')
     # Native projected buffers are checked in their own metric, not compared to a different projection.
     use_geodesic=op=='buffer_points'
     target=4326 if use_geodesic else out.crs
+    if native:
+        check(r,'buffer_output_crs',CRS(src.crs)==CRS(out.crs),'原生缓冲输出 CRS 与实际输入文件不一致。')
+        if CRS(src.crs)!=CRS(out.crs):return
     a=src.to_crs(target);b=out.to_crs(target)
     if not use_geodesic and not CRS(target).is_projected:
         incomplete(r,'角度缓冲未作米制距离核验。');return
+    unit=1 if use_geodesic else CRS(target).axis_info[0].unit_conversion_factor
+    tolerance=max(.05/unit,abs(distance)*1e-5)
+    spatial_index=b.sindex
     for i in indices:
-        geom=b.geometry.iloc[i]
-        if geom.geom_type!='Polygon':continue
-        coords=np.asarray(geom.exterior.coords);p=a.geometry.iloc[i]
+        p=a.geometry.iloc[i]
+        # Processing providers may reorder features and wrap a single part in MultiPolygon.
+        paths=spatial_index.query(p,predicate='within')
+        def center_error(j):
+            x0,y0,x1,y1=b.geometry.iloc[j].bounds
+            return math.hypot((x0+x1)/2-p.x,(y0+y1)/2-p.y)
+        candidates=[j for j in paths if j not in used]
+        if not candidates:
+            unmatched.append(int(i));continue
+        j=min(candidates,key=center_error);used.add(j)
+        geom=b.geometry.iloc[j]
+        if geom.geom_type=='MultiPolygon' and len(geom.geoms)==1:geom=geom.geoms[0]
+        if geom.geom_type!='Polygon' or geom.interiors:
+            unmatched.append(int(i));continue
+        coords=np.asarray(geom.exterior.coords)
         errors=[abs((geod.inv(p.x,p.y,x,y)[2] if use_geodesic else math.hypot(x-p.x,y-p.y))-abs(distance)) for x,y in coords]
         max_error=max(max_error,max(errors,default=0));checked+=1
-    tolerance=max(.05,abs(distance)*1e-5)
-    check(r,'buffer_distance',checked>0 and max_error<=tolerance,'点缓冲边界顶点距离与请求半径不一致。',
-          evidence={'checked':checked,'total':len(src),'max_vertex_error':max_error,'tolerance':tolerance,'metric':'ellipsoid_m' if use_geodesic else CRS(target).axis_info[0].unit_name})
+    check(r,'buffer_distance',checked>0 and not unmatched and max_error<=tolerance,'点缓冲未与原点配对，或边界顶点距离与请求半径不一致。',
+          evidence={'checked':checked,'total':len(src),'unmatched':unmatched,'max_vertex_error':max_error,'tolerance':tolerance,'metric':'ellipsoid_m' if use_geodesic else CRS(target).axis_info[0].unit_name})
     if checked<len(src):incomplete(r,f'点缓冲仅核验 {checked}/{len(src)} 个要素。')
     r['unverified'].append('仅检验边界顶点；曲线由多边形近似，未证明任意边界点误差。')
 
@@ -242,7 +259,7 @@ def validate_spatial(store,algorithm_id,args,data,preflight):
     try:
         if f=='overlay' and a and b:validate_overlay(store,op,a,b,output,r)
         elif f=='count' and a and b:validate_counts(store,a,b,output,args,ctx,r)
-        elif f=='distance' and a:validate_buffer(store,a,output,float(args.get('DISTANCE',args.get('distance_m',0))),r,op)
+        elif f=='distance' and a:validate_buffer(store,a,output,float(args.get('DISTANCE',args.get('distance_m',0))),r,op,algorithm_id.startswith('qgis:'))
         elif f=='raster_math':validate_raster_math(store,{key:id for key,id in bound.items() if store.get_layer(id).get('kind')=='raster'},output,args,ctx,r)
         elif f=='network' and op.startswith('shortestpath') and a:validate_route(store,a,output,args,ctx,r)
         else:incomplete(r,'本算法尚无适用的独立领域核验器；仅完成通用数据校验。')

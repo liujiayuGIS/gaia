@@ -101,8 +101,10 @@ class Store:
             db.execute('DELETE FROM layers WHERE id=?',(layer_id,))
             # Remove references used by standard and themed print layouts.
             layout=self.setting('layout',{})
-            for key in ('focus_layer_id','context_layer_id'):
+            for key in ('focus_layer_id','context_layer_id','comparison_layer_id'):
                 if layout.get(key)==layer_id:layout[key]=None
+            for spec in layout.get('items',{}).values():
+                if spec.get('layer_ids'):spec['layer_ids']=[id for id in spec['layer_ids'] if id!=layer_id]
             layout['template_bindings']={k:v for k,v in layout.get('template_bindings',{}).items() if v!=layer_id}
             db.execute('INSERT OR REPLACE INTO objects VALUES(?,?,?)',('settings','layout',json.dumps(layout,ensure_ascii=False)))
             order=self.setting('layer_order')
@@ -131,7 +133,7 @@ class Store:
         self.get_layer(layer_id)
         return json.loads((self.root / 'layers' / f'{layer_id}.geojson').read_text())
 
-    def add_layer(self, name, collection, *, source='upload', provenance=None, style=None):
+    def add_layer(self, name, collection, *, source='upload', provenance=None, style=None, native_file=None):
         import hashlib
         from shapely.geometry import shape
         from shapely.ops import unary_union
@@ -147,15 +149,22 @@ class Store:
         path = self.root / 'layers' / f'{layer_id}.geojson'
         temp = path.with_suffix('.tmp')
         temp.write_text(data)
-        os.replace(temp, path)
-        with self.lock, self.db() as db:
-            db.execute('INSERT INTO layers VALUES(?,?)', (layer_id, json.dumps(meta, ensure_ascii=False)))
+        native_target=path.with_suffix('.gpkg')
+        try:
+            os.replace(temp,path)
+            if native_file is not None:os.replace(native_file,native_target)
+            with self.lock, self.db() as db:
+                db.execute('INSERT INTO layers VALUES(?,?)', (layer_id, json.dumps(meta, ensure_ascii=False)))
+        except Exception:
+            path.unlink(missing_ok=True);temp.unlink(missing_ok=True);native_target.unlink(missing_ok=True)
+            raise
         return meta
 
     def style_layer(self, layer_id, **style):
         with self.lock:
             meta = self.get_layer(layer_id)
-            if meta.get('qgis_style_path') and any(k in style for k in ('color','field','labels')):meta.pop('qgis_style_path',None)
+            if style.get('field') and style['field'] not in meta['fields']:raise ValueError('制图字段不存在。')
+            if meta.get('qgis_style_path') and any(k in style for k in ('color','field','labels','classification')):meta.pop('qgis_style_path',None)
             meta['style'].update({k:v for k,v in style.items() if v is not None or k=='field'})
             with self.db() as db:
                 db.execute('UPDATE layers SET metadata=? WHERE id=?', (json.dumps(meta, ensure_ascii=False), layer_id))
@@ -183,7 +192,7 @@ class Store:
     def step(self, run_id, step_id):
         with self.db() as db:
             row=db.execute('SELECT data FROM tool_steps WHERE run_id=? AND step_id=?',(run_id,step_id)).fetchone()
-        return json.loads(row['data']) if row else None
+        return {**json.loads(row['data']),'id':step_id} if row else None
 
     def save_step(self, run_id, step_id, data):
         with self.lock, self.db() as db:
@@ -192,7 +201,8 @@ class Store:
 
     def steps(self, run_id):
         with self.db() as db:
-            return [json.loads(r['data']) for r in db.execute('SELECT data FROM tool_steps WHERE run_id=? ORDER BY rowid',(run_id,))]
+            return [{**json.loads(r['data']),'id':r['step_id']} for r in db.execute(
+                'SELECT step_id,data FROM tool_steps WHERE run_id=? ORDER BY rowid',(run_id,))]
 
     def delete_object(self, kind, object_id):
         with self.lock, self.db() as db:

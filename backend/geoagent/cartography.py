@@ -18,11 +18,13 @@ import numpy as np
 import rasterio
 from rasterio.vrt import WarpedVRT
 from pyproj import Transformer
-from pydantic import BaseModel,ConfigDict,Field
+from pydantic import BaseModel,ConfigDict,Field,model_validator
 from typing import Literal
 from .formats import frame,raster_path,raster_preview
 from .store import now
 from .plugins.cartography_styles import validate_item_style
+from .layout_spec import PROFILES,page_size
+from .memory import Memory,digest
 
 LOCK=threading.RLock()
 for f in ['/System/Library/Fonts/Supplemental/Arial Unicode.ttf',str(Path(os.environ.get('SystemRoot','C:/Windows'))/'Fonts/msyh.ttc'),'/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',str(Path(__file__).parent/'plugins/fonts/NotoSansCJKsc-Regular.otf')]:
@@ -46,8 +48,15 @@ class Layout(BaseModel):
     contour_interval: float=Field(default=200,ge=25,le=2000)
     context_layer_id: str | None=Field(default=None,max_length=100)
     focus_layer_id: str | None=Field(default=None,max_length=100)
-    paper: Literal['A4','A3']='A4'
+    paper: Literal['A4','A3','custom']='A4'
     orientation: Literal['landscape','portrait']='landscape'
+    output_profile: Literal['general','paper-single','paper-double','slides']='general'
+    width_mm: float=Field(default=297,ge=60,le=600)
+    height_mm: float=Field(default=210,ge=60,le=600)
+    output_dpi: Literal[100,150,200,300]=150
+    summary_text: str=Field(default='',max_length=300)
+    comparison_layer_id: str | None=Field(default=None,max_length=100)
+    class_breaks: list[float] | None=Field(default=None,min_length=2,max_length=8)
     north_arrow: bool=True
     north_position: Literal['top-left','top-right','bottom-left','bottom-right']='top-right'
     legend: bool=True
@@ -69,13 +78,43 @@ class Layout(BaseModel):
     terrain_contours: bool=True
     legend_precision: int=Field(default=0,ge=0,le=3)
 
+    @model_validator(mode='after')
+    def validate_breaks(self):
+        edges=self.class_breaks
+        if edges and (not all(math.isfinite(x) for x in edges) or any(a>=b for a,b in zip(edges,edges[1:]))):
+            raise ValueError('固定分级断点必须是严格递增的有限数值。')
+        return self
+
 
 def get_layout(store):
     return Layout.model_validate(store.setting('layout',{})).model_dump()
 
 
 def update_layout(store,changes):
-    layout=Layout.model_validate({**get_layout(store),**changes})
+    with store.lock:
+        value=configure_layout(store,get_layout(store),changes)
+        return store.put_object('settings','layout',value)
+
+
+def configure_layout(store,current,changes):
+    changes=dict(changes)
+    profile=changes.get('output_profile')
+    if profile in PROFILES and profile!=current.get('output_profile'):
+        preset={k:v for k,v in PROFILES[profile].items() if k!='label'}
+        changes={'paper':'custom','legend_position':'outside-right',**preset,**changes}
+    if 'paper' in changes and changes['paper']!='custom':changes['output_profile']='general'
+    if 'width_mm' in changes or 'height_mm' in changes:
+        if not profile:changes['output_profile']='general'
+    layout=Layout.model_validate({**current,**changes})
+    old_size=page_size(current);new_size=page_size(layout.model_dump())
+    if old_size!=new_size and 'items' not in changes:
+        sx,sy=(new/old for new,old in zip(new_size,old_size))
+        for item in layout.items.values():
+            for key,scale in [('x',sx),('width',sx),('y',sy),('height',sy)]:
+                if key in item:item[key]=float(item[key])*scale
+    for key,id in [('legend_position','legend'),('north_position','north_arrow'),('scale_position','scale_bar')]:
+        if key in changes and id in layout.items and 'items' not in changes:
+            layout.items[id].pop('x',None);layout.items[id].pop('y',None)
     import re
     if len(layout.items)>100:raise ValueError('布局元素上限100个。')
     for id,item in layout.items.items():
@@ -100,16 +139,17 @@ def update_layout(store,changes):
         if not(-180<=x0<x1<=180 and -85<=y0<y1<=85):raise ValueError('出图范围必须是有效 WGS84 边界。')
     requested={layout.font_family}|{i['font_family'] for i in layout.items.values() if 'font_family' in i}
     requested.discard('auto')
-    if requested:
+    existing={current.get('font_family')}|{i.get('font_family') for i in current.get('items',{}).values()}
+    if requested-existing:
         available={x['family'] for x in layout_styles(store)['fonts']}
-        if not requested<=available:raise ValueError('字体未安装：'+', '.join(sorted(requested-available))+'。请从实际字体目录选择。')
-    return store.put_object('settings','layout',layout.model_dump())
+        if requested-available-existing:raise ValueError('字体未安装：'+', '.join(sorted(requested-available-existing))+'。请从实际字体目录选择。')
+    return layout.model_dump()
 
 
 def layout_styles(store):
     from .plugins import PluginManager
     plugin=PluginManager(store).get('qgis')
-    return plugin.layout_styles()
+    return {**plugin.layout_styles(),'output_profiles':PROFILES}
 
 
 def update_layout_element(store,element_id,changes):
@@ -128,25 +168,34 @@ def position(value):
     return {'top-left':(.07,.9),'top-right':(.93,.9),'bottom-left':(.07,.09),'bottom-right':(.93,.09)}[value]
 
 
-def render_map(store,fmt='svg',dpi=150,layer_ids=None,overrides=None,preview=False,evidence=None):
+def render_map(store,fmt='svg',dpi=150,layer_ids=None,overrides=None,preview=False,evidence=None,*,snapshot=None,project_layers=None):
     if fmt not in ('png','jpeg','jpg','tiff','tif','svg','pdf'):raise ValueError('支持 PNG、JPEG、TIFF、SVG 和 PDF。')
     if dpi not in (100,150,200,300):raise ValueError('DPI 支持 100、150、200、300。')
-    config=Layout.model_validate({**get_layout(store),**(overrides or {})})
-    layers=[x for x in store.ordered_layers() if (not layer_ids or x['id'] in layer_ids) and x['style'].get('visible',True)]
+    snapshot=snapshot or map_snapshot(store,layer_ids,overrides)
+    layout,layers,selected=snapshot
+    config=Layout.model_validate(layout)
     if not layers:raise ValueError('请先导入或生成可见图层。')
     if config.plugin_id!='python':
         from .plugins import PluginManager
         renderer=PluginManager(store).choose('cartography',config.plugin_id)
-        content=renderer.render(store,config,fmt,dpi,layers,preview=preview)
-        if evidence is not None:evidence.update(getattr(renderer,'render_evidence',{}))
-        return content
+        if renderer.id=='qgis':
+            content=renderer.render(store,config,fmt,dpi,project_layers or layers,
+                                    preview=preview,map_layer_ids=selected,audit=evidence is not None)
+        elif renderer.id!='python':
+            content=renderer.render(store,config,fmt,dpi,[x for x in layers if x['id'] in selected],preview=preview)
+        if renderer.id!='python':
+            if evidence is not None:evidence.update(getattr(renderer,'render_evidence',{}))
+            return content
+    if evidence is not None:evidence['plugin_id']='python'
     advanced=(config.font_family!='auto' or config.north_style!='arrow' or config.north_color!='#263b43' or config.scale_style!='Single Box' or config.scale_units!='km' or config.scale_segments!=2 or config.terrain_palette!='terrain' or config.terrain_reverse or not config.terrain_hillshade or not config.terrain_contours or config.legend_precision!=0 or any(set(x)&{'north_style','scale_style','scale_units','scale_segments','legend_columns','font_family','font_weight','italic'} for x in config.items.values()))
-    if advanced:raise ValueError('当前高级制图样式需要 QGIS 渲染器，请将制图插件切换为 QGIS 或自动。')
+    if advanced or config.comparison_layer_id or config.class_breaks or config.summary_text:
+        raise ValueError('当前高级制图样式需要 QGIS 渲染器，请将制图插件切换为 QGIS 或自动。')
     if config.template!='standard':
         from .professional import render
         return render(store,config,layers,fmt,dpi)
-    dimensions={'A4':(11.69,8.27),'A3':(16.54,11.69)}[config.paper]
-    if config.orientation=='portrait':dimensions=dimensions[::-1]
+    dimensions=tuple(mm/25.4 for mm in page_size(layout))
+    layers=[layer for layer in layers if layer['id'] in selected]
+    text_scale=min(1,dimensions[0]/8.3)
     with LOCK:
         fig=plt.figure(figsize=dimensions,facecolor='white');ax=fig.add_axes([.07,.12,.86,.73]);ax.set_facecolor('#f5f8fa')
         patches=[];colorbar=None
@@ -157,7 +206,7 @@ def render_map(store,fmt='svg',dpi=150,layer_ids=None,overrides=None,preview=Fal
                 if layer.get('kind')=='raster':
                     with rasterio.open(raster_path(store,layer['id'])) as src,WarpedVRT(src,crs='EPSG:3857') as vrt:
                         from PIL import Image
-                        rgba=np.asarray(Image.open(io.BytesIO(raster_preview(store,layer['id'],1600))))
+                        rgba=np.asarray(Image.open(io.BytesIO(raster_preview(store,layer['id'],1600,color=layer['style'].get('color','#3c83b7')))))
                         ax.imshow(rgba,extent=[vrt.bounds.left,vrt.bounds.right,vrt.bounds.bottom,vrt.bounds.top],origin='upper',alpha=layer['style'].get('opacity',.85),zorder=z)
                 else:
                     gdf=frame(store,layer['id']).to_crs(3857)
@@ -165,9 +214,19 @@ def render_map(store,fmt='svg',dpi=150,layer_ids=None,overrides=None,preview=Fal
                     style=layer['style'];color=style.get('color','#397eab');field=style.get('field')
                     options={'ax':ax,'edgecolor':color,'linewidth':.7,'alpha':style.get('opacity',.25 if gdf.geom_type.str.contains('Polygon').all() else 1),'markersize':38,'zorder':z}
                     if gdf.geom_type.str.contains('Point').all():options.update(alpha=style.get('opacity',1),edgecolor='white',linewidth=.8)
-                    if field and field in gdf and np.issubdtype(gdf[field].dtype,np.number):
-                        cmap=LinearSegmentedColormap.from_list('layer',['#d8e8f2',color]);gdf.plot(column=field,cmap=cmap,**options)
-                        colorbar=(cmap,Normalize(float(gdf[field].min()),max(float(gdf[field].max()),float(gdf[field].min())+1)),field)
+                    if field and field in gdf:
+                        from pandas.api.types import is_numeric_dtype
+                        if is_numeric_dtype(gdf[field]) and style.get('classification')!='categorical':
+                            cmap=LinearSegmentedColormap.from_list('layer',['#d8e8f2',color]);gdf.plot(column=field,cmap=cmap,**options)
+                            if gdf[field].notna().any():
+                                colorbar=(cmap,Normalize(float(gdf[field].min()),max(float(gdf[field].max()),float(gdf[field].min())+1)),field)
+                        else:
+                            categories=gdf[field].astype('string').fillna('无值')
+                            labels=sorted(categories.unique())
+                            if len(labels)>12:categories=categories.where(categories.isin(labels[:12]),'其他')
+                            gdf.assign(gaia_category=categories).plot(column='gaia_category',categorical=True,cmap='tab20',**options)
+                            colors=plt.get_cmap('tab20',categories.nunique())
+                            patches[0:0]=[Patch(facecolor=colors(i),label=label) for i,label in enumerate(sorted(categories.unique()))]
                     else:gdf.plot(color=color,**options)
                     if style.get('labels','站' in layer['name']) and 'name' in gdf.columns and len(gdf)<=50:
                         for _,r in gdf.iterrows():
@@ -181,8 +240,8 @@ def render_map(store,fmt='svg',dpi=150,layer_ids=None,overrides=None,preview=Fal
             else:ax.set_xticks([]);ax.set_yticks([])
             ax.set_xlabel('Easting (m)' if config.grid else '');ax.set_ylabel('Northing (m)' if config.grid else '')
             for spine in ax.spines.values():spine.set_color('#b9c9d5');spine.set_linewidth(.8)
-            fig.text(.07,.92,config.title,fontsize=20,color='#18364d',weight='bold')
-            fig.text(.07,.877,config.subtitle,fontsize=9,color='#718595')
+            fig.text(.07,.92,config.title,fontsize=20*text_scale,color='#18364d',weight='bold')
+            fig.text(.07,.877,config.subtitle,fontsize=max(6,9*text_scale),color='#718595')
             if config.north_arrow:
                 x,y=position(config.north_position);ax.annotate('',xy=(x,y+.035),xytext=(x,y-.055),xycoords='axes fraction',arrowprops={'facecolor':'#17364c','edgecolor':'#17364c','width':3,'headwidth':10});ax.text(x,y+.055,'N',transform=ax.transAxes,ha='center',fontsize=12,weight='bold',color='#17364c')
             if config.scale_bar:
@@ -202,20 +261,144 @@ def render_map(store,fmt='svg',dpi=150,layer_ids=None,overrides=None,preview=Fal
         finally:plt.close(fig)
 
 
-def export_map(store,fmt='pdf',dpi=150,layer_ids=None,run_id=None):
-    evidence={};content=render_map(store,fmt,dpi,layer_ids,evidence=evidence)
-    export_id=uuid.uuid4().hex;folder=store.root/'exports';folder.mkdir(exist_ok=True);path=folder/f'{export_id}.{fmt}';path.write_bytes(content)
-    result={'id':export_id,'name':get_layout(store)['title']+'.'+fmt,'format':fmt,'dpi':dpi,'created_at':now(),'run_id':run_id,'plugin_id':get_layout(store).get('plugin_id','auto'),'url':f'/api/exports/{export_id}/download','layout':get_layout(store),'path':str(path.relative_to(store.root))}
-    from .map_quality import create_audit
-    preview=None
-    if not evidence.get('preview_path'):
-        preview=folder/(export_id+'-preview.png');preview.write_bytes(render_map(store,'png',150,layer_ids,preview=True))
-    audit=create_audit(store,evidence,result['layout'],run_id,export_id,preview)
-    result.update(map_review_id=audit['id'],quality={'cartography':audit['report']},preview_url=audit['preview_url'])
+def map_snapshot(store,layer_ids=None,changes=None,base=None):
+    with store.lock:
+        current=base['layout'] if base else get_layout(store)
+        layout=configure_layout(store,current,changes) if changes else current
+        layers=base['snapshot_layers'] if base else store.ordered_layers()
+        by_id={x['id']:x for x in layers}
+        selected=layer_ids if layer_ids is not None else base['map_layer_ids'] if base else [
+            x['id'] for x in layers if x['style'].get('visible',True) and x['id']!=layout.get('comparison_layer_id')]
+        fixed=layout.get('items',{}).get('main_map',{}).get('layer_ids') or (
+            [layout['focus_layer_id']] if layout.get('focus_layer_id') else [])
+        # Explicit export selection takes precedence over the workspace's focused map layer.
+        if layer_ids is not None:
+            layout={**layout,'focus_layer_id':None,'items':{**layout.get('items',{})}}
+            if 'main_map' in layout['items']:
+                layout['items']['main_map']={k:v for k,v in layout['items']['main_map'].items() if k!='layer_ids'}
+        selected=list(dict.fromkeys(fixed if fixed and layer_ids is None else selected))
+        if layout.get('comparison_layer_id') in selected:
+            raise ValueError('对照图层与主图层重复，请选择不同的数据。')
+        references=set(selected)
+        references.update(id for id in (layout.get('context_layer_id'),layout.get('comparison_layer_id')) if id)
+        for spec in layout.get('items',{}).values():references.update(spec.get('layer_ids',[]))
+        if not selected or not references<=by_id.keys():
+            raise ValueError('请先选择有效的制图图层；部分布局引用已失效。')
+        return layout,[x for x in layers if x['id'] in references],selected
+
+
+def exported_map(store,export_id):
+    item=store.object('exports',export_id)
+    if not item.get('snapshot_layers') or not item.get('map_review_id'):
+        raise ValueError('此地图没有可以继续编辑的布局快照，请重新导出。')
+    return item
+
+
+def use_export_layout(store,export_id):
+    item=exported_map(store,export_id)
+    layout=item['layout']
+    for layer in item['snapshot_layers']:
+        id=layer['id']
+        if Memory(store).fingerprint(id)[0]!=item['layer_versions'][id]:
+            raise ValueError('此成果的数据已变化，请使用原文件或从当前图层重新设计。')
+    specs=layout.get('items',{})
+    return update_layout(store,{**layout,'items':{**specs,
+        'main_map':{**specs.get('main_map',{}),'layer_ids':item['map_layer_ids']}}})
+
+
+def export_map(store,fmt='pdf',dpi=None,layer_ids=None,run_id=None,*,changes=None,base_export_id=None):
+    return export_maps(store,[fmt],dpi,layer_ids,run_id,changes=changes,base_export_id=base_export_id)['maps'][0]
+
+
+def export_maps(store,formats,dpi=None,layer_ids=None,run_id=None,*,changes=None,base_export_id=None):
+    """Export one frozen layout as one or more files, sharing a native project."""
+    from .validation import export_format
+    from .map_quality import create_audit,export_readback
+    from .plugins import PluginManager
+    formats=list(dict.fromkeys('tiff' if str(value).lower()=='tif' else export_format(value) for value in formats))
+    if not formats or not set(formats)<={'pdf','svg','png','jpeg','tiff'}:
+        raise ValueError('请选择 PDF、SVG、PNG、JPG 或 TIFF。')
+    base=exported_map(store,base_export_id) if base_export_id else None
+    if base and layer_ids is not None:raise ValueError('从已有地图另存时使用原图层；如需换数据，请新建出图。')
+    with store.lock:
+        snapshot=map_snapshot(store,layer_ids,changes,base)
+        project_layers=store.ordered_layers() if not base and layer_ids is None else None
+    layout,layers,selected=snapshot
+    dpi=dpi if dpi is not None else layout['output_dpi']
+    if dpi not in (100,150,200,300):raise ValueError('DPI 支持 100、150、200、300。')
+    memory=Memory(store)
+    def versions():return {x['id']:memory.fingerprint(x['id'],include_removed=True)[0] for x in layers}
+    hashes=versions()
+    if base and any(base['layer_versions'].get(id)!=value for id,value in hashes.items()):
+        raise ValueError('原地图使用的数据版本已变化，请从有效图层重新出图。')
+    renderer=PluginManager(store).choose('cartography',layout['plugin_id']) if len(formats)>1 and layout['plugin_id']!='python' else None
+    project_payload=None
+    if renderer and renderer.id=='qgis':
+        renders,project_payload=renderer.render_many(store,layout,formats,dpi,project_layers or layers,selected)
+    else:
+        renders={}
+        for fmt in formats:
+            evidence={}
+            renders[fmt]=(render_map(store,fmt,dpi,evidence=evidence,snapshot=snapshot,project_layers=project_layers),evidence)
+            project_payload=evidence.pop('project_payload',None) or project_payload
+    suffix=' · '+PROFILES[layout['output_profile']]['label'] if base and layout['output_profile'] in PROFILES and base['layout']['output_profile']!=layout['output_profile'] else ''
+    name=layout['title']+suffix
+    folder=store.root/'exports';folder.mkdir(exist_ok=True)
+    batch_id=uuid.uuid4().hex if len(formats)>1 else None
+    layout_hash=digest(layout)
+    outputs=[]
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+        for fmt in formats:
+            content,evidence=renders[fmt]
+            extension='jpg' if fmt=='jpeg' else fmt
+            export_id=uuid.uuid4().hex;path=folder/f'{export_id}.{extension}'
+            item={'id':export_id,'name':name+'.'+extension,'format':fmt,'dpi':dpi,'created_at':now(),'run_id':run_id,
+                  'role':'map','plugin_id':evidence.pop('plugin_id',layout['plugin_id']),'url':f'/api/exports/{export_id}/download',
+                  'layout':layout,'layout_hash':layout_hash,'path':str(path.relative_to(store.root)),
+                  'snapshot_layers':layers,'map_layer_ids':selected,'layer_versions':hashes,
+                  'based_on_export_id':base_export_id,'batch_id':batch_id}
+            preview=export_readback(content,fmt,evidence,layout,Path(scratch)/f'{fmt}-preview.png')
+            if preview is None and not evidence.get('preview_path'):
+                preview=Path(scratch)/f'{fmt}-preview.png'
+                preview.write_bytes(render_map(store,'png',150,preview=True,snapshot=snapshot))
+            outputs.append((item,content,evidence,preview))
+        if hashes!=versions():raise ValueError('渲染期间图层文件发生变化，导出取消。')
+        maps=[]
+        for item,content,evidence,preview in outputs:
+            audit=create_audit(store,evidence,layout,run_id,item['id'],preview)
+            (store.root/item['path']).write_bytes(content)
+            maps.append({**item,'map_review_id':audit['id'],'quality':{'cartography':audit['report']},
+                         'preview_url':audit['preview_url'],'sha256':audit['evidence']['artifact_sha256']})
+    if project_payload:
+        from .plugins.qgis_plugin import QGISPlugin
+        project=QGISPlugin().record_project(store,project_payload,name,layout,run_id=run_id,parent_export_id=maps[0]['id'])
+        for item in maps:item.update(project_id=project['id'],artifacts=project['artifacts'])
+    for item in maps:store.put_object('exports',item['id'],item)
+    bundle=None
+    if batch_id:
+        import zipfile
+        path=folder/f'{batch_id}.zip'
+        with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
+            for item in maps:
+                file=store.root/item['path']
+                archive.write(file,'map'+file.suffix)
+        bundle=store.put_object('exports',batch_id,{
+            'id':batch_id,'batch_id':batch_id,'role':'map_bundle','name':name+' · 多格式.zip','format':'zip',
+            'path':str(path.relative_to(store.root)),'url':f'/api/exports/{batch_id}/download','run_id':run_id,
+            'layout_hash':layout_hash,'created_at':now()})
     if run_id:
         for old in store.objects('exports'):
-            if old.get('run_id')!=run_id or old.get('format')!=fmt or old.get('name')!=result['name'] or not old.get('map_review_id'):continue
+            if old.get('run_id')!=run_id or old.get('superseded_by') or not old.get('map_review_id'):continue
+            replacement=next((item for item in maps if all(old.get(key)==item.get(key) for key in (
+                'format','name','layer_versions','map_layer_ids','based_on_export_id')) and old['id']!=item['id']),None)
+            if not replacement:continue
             review=store.object('map_reviews',old['map_review_id'])
-            if review['report']['errors'] or review['visual_review']['status']=='needs_revision':
-                old['superseded_by']=export_id;store.put_object('exports',old['id'],old)
-    return store.put_object('exports',export_id,result)
+            if not review['report']['errors'] and review['visual_review']['status']!='needs_revision':continue
+            old['superseded_by']=replacement['id'];store.put_object('exports',old['id'],old)
+            if old.get('batch_id'):
+                bundle_old=store.object('exports',old['batch_id'])
+                store.put_object('exports',bundle_old['id'],{**bundle_old,'superseded_by':replacement['id']})
+            else:
+                for artifact in old.get('artifacts',[]):
+                    store.put_object('exports',artifact['id'],{**artifact,'superseded_by':replacement['id']})
+    return {'maps':maps,'bundle':bundle}

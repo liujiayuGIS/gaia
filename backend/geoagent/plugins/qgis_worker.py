@@ -86,7 +86,7 @@ def outputs_from_result(result,job,context):
 def run(request,app):
     import processing
     job=Path(request['job'])
-    if sys.platform=='win32' and request['operation'] in ('render','project','template'):
+    if sys.platform=='win32' and request['operation'] in ('render','project','template','scene'):
         from qgis.PyQt.QtCore import QDir,QTemporaryFile,QTemporaryDir
         probe=QTemporaryFile();opened=probe.open()
         if not opened:
@@ -101,7 +101,7 @@ def run(request,app):
     if request['operation']=='catalog':
         return {'version':Qgis.QGIS_VERSION,'providers':[{'id':p.id(),'name':p.name()} for p in app.processingRegistry().providers()],
                 'algorithms':[definition(a) for a in app.processingRegistry().algorithms()]}
-    if request['operation'] in ('render','project','open_project','template'):
+    if request['operation'] in ('render','project','open_project','template','scene'):
         from qgis_cartography import execute
         return execute(request)
     context=QgsProcessingContext();context.setProject(QgsProject.instance());context.setTemporaryFolder(str(job/'tmp'))

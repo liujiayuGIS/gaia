@@ -25,6 +25,7 @@ def input_ids(registry,name,args):
         return [v for k,v in args.get('arguments',{}).items() if k.endswith('_id') and isinstance(v,str)]
     if name in ('execute_code','run_code_recipe','verify_code_recipe') or name.startswith('recipe_'):
         return list(args.get('inputs',{}).values())
+    if name=='export_map':return args.get('layer_ids') or []
     return [v for k,v in args.items() if k.endswith('layer_id') and isinstance(v,str)]
 
 
@@ -69,10 +70,11 @@ def execute(registry,run_id,name,raw,cancel):
     signature=digest([name,raw]);previous=store.step(run_id,step_id)
     if previous and previous['signature']!=signature:raise ValueError('恢复时工具参数发生变化，请新建任务。')
     if previous and previous['status']=='completed' and previous.get('result',{}).get('success'):
-        removed={s.get('result',{}).get('data',{}).get('removed_id') for s in store.steps(run_id)
+        removed={s['result']['data']['removed_id'] for s in store.steps(run_id)
                  if s.get('name')=='remove_layer' and s.get('result',{}).get('success')}
         from .spatial_contracts import semantic_metadata
-        declarations=previous['result'].get('data',{}).get('quality',{}).get('preflight',{}).get('declarations',{})
+        data=previous['result'].get('data')
+        declarations=data.get('quality',{}).get('preflight',{}).get('declarations',{}) if isinstance(data,dict) else {}
         for id,old in declarations.items():
             if semantic_metadata(store,id,include_removed=id in removed)!=old:raise ValueError('输入的空间语义声明在暂停后变化，请重新规划任务。')
         for id,expected in previous.get('input_hashes',{}).items():
@@ -98,6 +100,9 @@ def execute(registry,run_id,name,raw,cancel):
     try:
         tool=registry.tools.get(name)
         if not tool:raise ValueError('未知工具；只能调用当前注册工具。')
+        if run.get('map_export_id'):
+            from .studio_tools import EDIT_MAP_TOOLS
+            if name not in EDIT_MAP_TOOLS:raise ValueError('当前请求绑定了地图成果，请用 export_map.changes 调整版式。')
         args=tool.args.model_validate(raw);ids=input_ids(registry,name,raw)
         for id in ids:
             try:catalog=store.object('catalog',id)
@@ -128,8 +133,10 @@ def execute(registry,run_id,name,raw,cancel):
         store.event(run_id,'validation_completed',{'step_id':step_id,'tool':name,'checks':report})
         result={'success':report['passed'],'data':data,'validation':report}
         if not report['passed']:result['error']='；'.join(report['errors'])
-    except GraphInterrupt:
-        record['status']='waiting_approval';store.save_step(run_id,step_id,record)
+    except GraphInterrupt as exc:
+        pending=exc.args[0][0].value
+        record['status']='waiting_input' if pending.get('kind')=='task_input' else 'waiting_approval'
+        store.save_step(run_id,step_id,record)
         raise
     except InterruptedError:raise
     except Exception as exc:

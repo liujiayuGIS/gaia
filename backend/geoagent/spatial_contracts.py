@@ -116,7 +116,14 @@ def preflight(store, algorithm_id, arguments, context=None):
     bound=bindings(store,algorithm_id,arguments);r['inputs']=bound
     metas={id:store.get_layer(id) for id in dict.fromkeys(bound.values())}
     r['input_hashes']={id:Memory(store).fingerprint(id)[0] for id in metas}
-    crs={id:CRS(m.get('provenance',{}).get('native_crs') or m['crs']) for id,m in metas.items()}
+    from .formats import data_crs
+    crs={id:data_crs(store,meta) for id,meta in metas.items()}
+    r['input_crs']={id:ref.to_string() for id,ref in crs.items()}
+    for id,meta in metas.items():
+        declared=meta.get('provenance',{}).get('native_crs') or meta['crs']
+        check(r,'input_crs',CRS(declared)==crs[id],
+              '目录声明与实际分析文件的 CRS 不一致。计算按实际文件；需要原投影时请重新导入源数据。',
+              evidence={'layer_id':id,'declared_crs':declared,'file_crs':crs[id].to_string()},severity='warning')
     semantics={id:semantic_metadata(store,id) for id in metas}
     vectors=[id for id,m in metas.items() if m.get('kind')!='raster']
     rasters=[id for id,m in metas.items() if m.get('kind')=='raster']
@@ -131,14 +138,15 @@ def preflight(store, algorithm_id, arguments, context=None):
     if f=='distance' and vectors:
         id=vectors[0]
         if algorithm_id.startswith('qgis:'):
-            geographic=crs[id].is_geographic
-            check(r,'distance_crs',not geographic or ctx.distance_unit=='layer_units','QGIS 平面距离不能把经纬度当米；先重投影或明确使用角度单位。')
+            projected=crs[id].is_projected
+            check(r,'distance_crs',projected or (crs[id].is_geographic and ctx.distance_unit=='layer_units'),
+                  '实际文件不是投影坐标系。米制 QGIS 缓冲请先重投影；经纬度仅支持明确选 layer_units 后按角度计算。')
             if ctx.distance_unit in ('m','km'):
-                factor=crs[id].axis_info[0].unit_conversion_factor
-                check(r,'distance_unit',not geographic and abs(factor-(1000 if ctx.distance_unit=='km' else 1))<1e-9,
+                check(r,'distance_unit',projected and all(abs(axis.unit_conversion_factor-(1000 if ctx.distance_unit=='km' else 1))<1e-9 for axis in crs[id].axis_info[:2]),
                       '声明的距离单位与算法实际输入坐标单位不一致；先换算参数或重投影。')
-            elif not geographic and ctx.distance_unit is None:
-                check(r,'distance_unit',abs(crs[id].axis_info[0].unit_conversion_factor-1)<1e-9,'非米制投影须明确 distance_unit=layer_units，或先重投影。')
+            elif projected and ctx.distance_unit is None:
+                check(r,'distance_unit',all(abs(axis.unit_conversion_factor-1)<1e-9 for axis in crs[id].axis_info[:2]),
+                      '非米制投影须明确 distance_unit=layer_units，或先重投影。')
         r['warnings'].append('距离的现实含义仍取决于源数据坐标基准和投影适用范围。')
     if f=='overlay' and len(vectors)>=2:
         if not algorithm_id.startswith('qgis:'):
@@ -194,5 +202,5 @@ def preflight(store, algorithm_id, arguments, context=None):
     if f=='general':r['unverified'].append('此算法尚无专属语义规则与独立领域核验器。')
     r['declarations']=semantics
     r['needs_user_input']=any(x['status']=='error' and x['code'] in ('population_semantics','population_unit','elevation_unit','travel_mode','data_dates') for x in r['checks'])
-    r['fingerprint']=digest([algorithm_id,arguments,r['context'],r['input_hashes'],semantics])
+    r['fingerprint']=digest([algorithm_id,arguments,r['context'],r['input_hashes'],r['input_crs'],semantics])
     return r

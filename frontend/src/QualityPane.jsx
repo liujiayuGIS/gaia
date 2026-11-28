@@ -45,11 +45,11 @@ export function SpatialOptions({value,onChange,algorithmId}){
  </details>;
 }
 
-export default function QualityPane({revision,refresh,notice,onAssistant}){
+export default function QualityPane({revision,refresh,notice,onAssistant,flushLayout}){
  const [audit,setAudit]=useState(null),[busy,setBusy]=useState(''),[error,setError]=useState('');
  useEffect(()=>{setAudit(null)},[revision]);
- async function inspect(){setBusy('正在生成地图并检查');setError('');try{setAudit(await post('/layout/audit',{}))}catch(e){setError(e.message)}finally{setBusy('')}}
- async function polish(){setBusy('正在调整版式');setError('');try{await post('/layout/polish',{preset:'publication'});await refresh();notice('已调整说明字号与图例位置，请重新检查地图。')}catch(e){setError(e.message)}finally{setBusy('')}}
+ async function inspect(){setBusy('正在生成地图并检查');setError('');try{await flushLayout?.();setAudit(await post('/layout/audit',{}))}catch(e){setError(e.message)}finally{setBusy('')}}
+ async function polish(){setBusy('正在调整版式');setError('');try{await flushLayout?.();await post('/layout/polish',{preset:'publication'});await refresh();notice('已调整说明字号与图例位置，请重新检查地图。')}catch(e){setError(e.message)}finally{setBusy('')}}
  return <section className="task-pane quality-pane"><header className="pane-title"><h2>质量与审图</h2><ShieldCheck size={16}/></header><div className="pane-fields"><p>检查出图布局、图例和标注；结合真实地图预览复核成果。</p><div className="button-row"><button disabled={!!busy} onClick={inspect}>{busy?<LoaderCircle className="spin" size={14}/>:<ShieldCheck size={14}/>}检查当前布局</button><button disabled={!!busy} onClick={polish}>应用出版版式</button></div>{busy&&<p role="status">{busy}…</p>}{error&&<p className="form-error" role="alert">{error}</p>}
  {audit&&<><a href={audit.preview_url} target="_blank" rel="noreferrer"><img className="audit-preview" src={audit.preview_url} alt="本次审阅的完整地图布局"/></a><p>{audit.quality.cartography.passed?'已覆盖的程序检查通过':'程序检查发现问题'} · 视觉审阅尚需完成</p><QualityDetails report={audit.quality.cartography}/><button onClick={()=>onAssistant('请审阅当前地图：调用 inspect_map 查看真实地图，检查标注、图例、比例尺、指北针、留白和配色。给出具体问题，修正后重新出图并记录视觉审阅。')}>交给 GAIA 视觉审阅</button><small>需连接支持图像输入的模型；地图预览会发送给模型。</small></>}
  </div></section>;

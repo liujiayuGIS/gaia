@@ -58,7 +58,8 @@ def execute(store,registry,workflow_id,run_id,cancel):
             raise ValueError(f"工作流节点 {node['id']} 失败：{result['error']}。已生成的图层保留。")
         outputs[node['id']]=result['data'];store.event(run_id,'workflow_node_completed',{'node_id':node['id'],'layer_id':result['data']['layer_id']})
         store.put_object('workflow_runs',receipt['id'],receipt)
-        plan['steps'][index]['status']='completed';store.put_object('settings','plan:'+run_id,plan)
+        plan['steps'][index].update(status='completed',evidence=[result['step_id']])
+        store.put_object('settings','plan:'+run_id,plan)
         store.event(run_id,'plan_updated',plan)
     receipt['status']='completed';store.put_object('workflow_runs',receipt['id'],receipt)
     return {'workflow_id':workflow_id,'receipt_id':receipt['id'],'outputs':outputs,'status':'completed'}

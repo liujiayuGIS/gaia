@@ -55,12 +55,15 @@ class ChatRequest(BaseModel):
     reply_to: MessageReference | None=None
     edit_of: str | None=Field(default=None,max_length=100)
     reanswer_of: str | None=Field(default=None,max_length=100)
+    map_export_id: str | None=Field(default=None,max_length=100)
 
 class ResumeRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
     api_key: str=Field(default='',repr=False,max_length=1000)
     approval_id: str | None=None
     approved: bool | None=None
+    confirmation_id: str | None=None
+    values: dict[str,str]=Field(default_factory=dict,max_length=5)
     max_output_tokens: int | None=Field(default=None,ge=256,le=32768)
 
 class KnowledgeRequest(BaseModel):
@@ -94,6 +97,7 @@ class StyleRequest(BaseModel):
     opacity: float | None=Field(default=None,ge=0,le=1)
     labels: bool | None=None
     field: str | None=None
+    classification: Literal['auto','categorical'] | None=None
     color: str | None=Field(default=None,pattern=r'^#[0-9a-fA-F]{6}$')
 
 class PreflightRequest(BaseModel):
@@ -104,6 +108,15 @@ class PreflightRequest(BaseModel):
 
 class MapAuditRequest(BaseModel):
     export_id:str | None=None
+
+class MapExportRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    format:str='pdf'
+    formats:list[str] | None=Field(default=None,min_length=1,max_length=5)
+    dpi:Literal[100,150,200,300] | None=None
+    layer_ids:list[str] | None=None
+    base_export_id:str | None=None
+    changes:dict | None=None
 
 class MapPolishRequest(BaseModel):
     preset:Literal['publication','reference']='publication'
@@ -285,10 +298,10 @@ def create_app(workspace=None):
     @app.get('/api/layout/scene')
     def layout_scene():
         from .plugins import PluginManager
-        layout=cartography.Layout.model_validate(cartography.get_layout(store))
-        plugin=PluginManager(store).choose('cartography',layout.plugin_id)
+        layout,layers,selected=cartography.map_snapshot(store)
+        plugin=PluginManager(store).choose('cartography',layout['plugin_id'])
         if not hasattr(plugin,'scene'):raise ValueError('当前插件未提供可编辑布局场景。请选择支持该能力的插件。')
-        return plugin.scene(store,layout,[x for x in store.ordered_layers() if x['style'].get('visible',True)])
+        return plugin.scene(store,layout,layers,map_layer_ids=selected) if plugin.id=='qgis' else plugin.scene(store,layout,layers)
 
     @app.get('/api/layout-scenes/{scene_id}/{element_id}.png')
     def layout_element(scene_id: str,element_id: str):
@@ -337,7 +350,13 @@ def create_app(workspace=None):
     def preview():return Response(cartography.render_map(store,'svg',100,preview=True),media_type='image/svg+xml')
 
     @app.post('/api/layout/export')
-    def export_map(body: dict):return cartography.export_map(store,body.get('format','pdf'),int(body.get('dpi',150)),body.get('layer_ids'))
+    def export_map(body: MapExportRequest):
+        if body.formats is not None:
+            return cartography.export_maps(store,body.formats,body.dpi,body.layer_ids,changes=body.changes,base_export_id=body.base_export_id)
+        return cartography.export_map(store,body.format,body.dpi,body.layer_ids,changes=body.changes,base_export_id=body.base_export_id)
+
+    @app.post('/api/layout/from-export/{export_id}')
+    def use_saved_layout(export_id:str):return cartography.use_export_layout(store,export_id)
 
     @app.get('/api/exports')
     def exports():return store.objects('exports')
@@ -345,6 +364,9 @@ def create_app(workspace=None):
     @app.get('/api/exports/{export_id}/download')
     def download(export_id: str):
         item=store.object('exports',export_id);path=store.root/item['path']
+        if item.get('sha256'):
+            from .validation import artifact_proof
+            if not artifact_proof(store,item)['passed']:raise ValueError('成果文件已更改或丢失，请重新导出。')
         return FileResponse(path,filename=item['name'])
 
     @app.post('/api/view')
@@ -485,9 +507,13 @@ def create_app(workspace=None):
         original=None
         if body.reanswer_of:
             original=source_run(store,body.reanswer_of,body.session_id)
-            if original['status'] in ('queued','running','waiting_approval'):raise ValueError('请等待原任务结束，再重新回答。')
-            if body.mode not in ('model','offline') or any((body.algorithm_id,body.code,body.workflow_id,body.recipe_id,body.verify_recipe_id,body.arguments,body.inputs,body.acceptance,body.analysis_context)):
+            if original['status'] in ('queued','running','waiting_approval','waiting_input'):raise ValueError('请等待原任务结束，再重新回答。')
+            if body.mode not in ('model','offline') or any((body.algorithm_id,body.code,body.workflow_id,body.recipe_id,body.verify_recipe_id,body.arguments,body.inputs,body.acceptance,body.analysis_context,body.map_export_id)):
                 raise ValueError('重新回答仅整理原任务记录，不能包含新的处理操作。')
+        if body.map_export_id:
+            if body.mode not in ('model','offline'):raise ValueError('请选择自然语言调整地图。')
+            selected_map=cartography.exported_map(store,body.map_export_id)
+            if selected_map.get('run_id'):source_run(store,selected_map['run_id'],body.session_id)
         config=None
         if body.mode=='model':config=resolve_config(body.base_url,body.model,body.api_key,body.protocol,body.reasoning_effort,body.max_output_tokens)
         elif body.mode not in ('offline','algorithm','workflow','code'):raise ValueError('未知运行模式。')
@@ -524,7 +550,7 @@ def create_app(workspace=None):
     def resume_run(run_id:str,body:ResumeRequest):
         try:run=store.run(run_id)
         except KeyError:raise HTTPException(404,'运行不存在。')
-        if run['status'] not in ('failed','interrupted','cancelled','waiting_approval'):
+        if run['status'] not in ('failed','interrupted','cancelled','waiting_approval','waiting_input'):
             raise HTTPException(409,'当前任务不可恢复。')
         if run.get('checkpoint_version')!=1:raise ValueError('旧版任务没有检查点，请新建任务。')
         decision=None
@@ -532,7 +558,12 @@ def create_app(workspace=None):
             pending=run.get('pending_approval',{})
             if body.approval_id!=pending.get('id') or body.approved is None:raise ValueError('请提交当前操作的明确审批决定。')
             decision={'approval_id':body.approval_id,'approved':body.approved}
-        elif body.approval_id is not None:raise ValueError('当前任务没有待审批操作。')
+        elif run['status']=='waiting_input':
+            from .task_input import validate_answers
+            pending=run['pending_confirmation']
+            if body.confirmation_id!=pending['id']:raise ValueError('请提交当前任务卡片的回答。')
+            decision={'confirmation_id':pending['id'],'values':validate_answers(store,pending,body.values)}
+        elif body.approval_id is not None or body.confirmation_id is not None:raise ValueError('当前任务没有待确认操作。')
         config=None
         if run['mode']=='model':
             saved=run['model_config'];key=body.api_key or credentials.get(run_id,'')
@@ -548,8 +579,9 @@ def create_app(workspace=None):
             else:
                 try:run=store.run(run_id)
                 except KeyError:raise HTTPException(404,'运行不存在。')
-                if run['status']=='waiting_approval':
-                    run.update(status='cancelled',message='审批等待已取消，成果保留。',resumable=False);store.save_run(run)
+                if run['status'] in ('waiting_approval','waiting_input'):
+                    run.update(status='cancelled',message='已取消等待确认，成果保留。',resumable=False)
+                    run.pop('pending_approval',None);run.pop('pending_confirmation',None);store.save_run(run)
         return {'requested':bool(cancel),'note':'停止执行并保留检查点；已完成图层不会回滚。'}
 
     @app.get('/api/runs/{run_id}/export')

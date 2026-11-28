@@ -45,6 +45,7 @@ pydantic_core==2.50.2
 Pygments==2.21.0
 pyogrio==0.13.0
 pyparsing==3.3.3
+pypdfium2==5.15.2
 pyproj==3.7.2
 pytest==8.4.2
 python-dateutil==3.0.0

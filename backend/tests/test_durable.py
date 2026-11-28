@@ -283,18 +283,19 @@ def test_empty_layer_is_valid_but_reported_as_empty(tmp_path,monkeypatch):
 
 
 @pytest.mark.skipif(os.environ.get('GEOAGENT_NATIVE_TESTS')!='1',reason='Native QGIS / Seatbelt integration is opt-in')
-def test_native_qgis_through_durable_harness_and_acceptance(tmp_path,monkeypatch):
-    import geopandas as gpd
-    from shapely.geometry import Point
+@pytest.mark.parametrize('distance',[1,100])
+def test_native_qgis_through_durable_harness_and_acceptance(tmp_path,monkeypatch,distance):
+    import math
     from geoagent import formats
     monkeypatch.delenv('GEOAGENT_DISABLE_QGIS',raising=False)
     store=Store(tmp_path)
-    layer=formats.add_frame(store,'stations',gpd.GeoDataFrame({'name':['A']},geometry=[Point(550000,5180000)],crs=32610),{})
+    asset=formats.stage_files(store,[('stations.csv',b'name,x,y\nA,550000,5180000\n')])
+    layer=formats.import_asset(store,asset['id'],source_crs='EPSG:32610')
     job=run('native',mode='algorithm',algorithm_id='qgis:native:buffer',arguments={
-        'INPUT':layer['id'],'DISTANCE':100,'SEGMENTS':32,'END_CAP_STYLE':0,'JOIN_STYLE':0,'MITER_LIMIT':2,'DISSOLVE':False},
+        'INPUT':layer['id'],'DISTANCE':distance,'SEGMENTS':32,'END_CAP_STYLE':0,'JOIN_STYLE':0,'MITER_LIMIT':2,'DISSOLVE':False},
         acceptance={'require_layer':True,'layer':{'crs':'EPSG:32610','min_count':1,'max_count':1,'fields':['name']}})
     execute_run(store,Registry(store),job,None,threading.Event())
     done=store.run('native');assert done['status']=='completed',done
     assert done['validation']['passed'] and len(done['output_layers'])==1
     output=formats.frame(store,done['output_layers'][0]).to_crs(32610)
-    assert output.area.iloc[0]==pytest.approx(31415.9265,rel=.001)
+    assert output.area.iloc[0]==pytest.approx(math.pi*distance**2,rel=.001)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import csv
 import shutil
 import uuid
 import zipfile
@@ -12,10 +13,11 @@ import numpy as np
 import pyogrio
 import rasterio
 from PIL import Image
+from pyproj import CRS
 from rasterio.vrt import WarpedVRT
 from rasterio.warp import transform_bounds
 from .store import now
-from .gis import import_bytes
+from .gis import read_collection,validate_collection
 
 VECTOR_SUFFIXES={'.geojson','.json','.csv','.gpkg','.shp','.kml','.gml','.fgb','.parquet','.geojsonl','.dxf','.gpx','.tab','.mif'}
 RASTER_SUFFIXES={'.tif','.tiff','.img','.asc','.jp2','.png','.jpg','.jpeg','.bil','.dem','.grd'}
@@ -108,7 +110,6 @@ def import_asset(store, asset_id, resource=None, source_crs=None, sublayer=None,
             if source_crs and str(src.crs)!=source_crs:
                 # Explicitly declared CRS only when missing; never silently relabel known data.
                 if src.crs:
-                    from pyproj import CRS
                     if CRS(src.crs)!=CRS(source_crs):
                         raise ValueError('栅格已声明其他坐标系，请先按原坐标系导入，再重投影。')
                 else:
@@ -121,8 +122,15 @@ def import_asset(store, asset_id, resource=None, source_crs=None, sublayer=None,
     else:
         ext=path.suffix.lower()
         if ext in ('.csv','.json','.geojson'):
-            data=import_bytes(path.name,path.read_bytes(),source_crs or 'EPSG:4326')
-            meta=store.add_layer(path.stem,data,provenance={**prov,'source_crs':source_crs or 'EPSG:4326','native_crs':source_crs or 'EPSG:4326'})
+            declared=source_crs or 'EPSG:4326'
+            raw=read_collection(path.name,path.read_bytes(),declared)
+            display=validate_collection(raw,declared)
+            native=CRS.from_user_input(declared)
+            if native==CRS.from_epsg(4326):
+                meta=store.add_layer(path.stem,display,provenance={**prov,'source_crs':declared,'native_crs':'EPSG:4326'})
+            else:
+                original=gpd.GeoDataFrame.from_features(raw['features'],crs=native)
+                meta=add_frame(store,path.stem,original,{**prov,'source_crs':declared},source='upload')
         else:
             if ext=='.shp' and not any(p.name.lower()==path.stem.lower()+'.dbf' for p in path.parent.iterdir()):
                 raise ValueError('Shapefile 缺少 .dbf 属性文件，请连同配套文件重新上传。')
@@ -146,7 +154,6 @@ def import_asset(store, asset_id, resource=None, source_crs=None, sublayer=None,
                     raise ValueError('文件缺少坐标系，请在 source_crs 中明确指定 EPSG 编码。')
                 frame=frame.set_crs(source_crs)
             elif source_crs:
-                from pyproj import CRS
                 if CRS(frame.crs)!=CRS(source_crs):
                     raise ValueError('文件原有坐标系与声明不一致，请按原坐标系导入。')
             meta=add_frame(store,path.stem,frame,prov,source='upload')
@@ -176,15 +183,32 @@ def add_frame(store, name, frame, provenance, source='analysis',style=None):
         if display.geometry.has_z.any():raise ValueError('当前二维地图不支持三维几何，请先转为二维数据。')
     data=json.loads(display.to_json(drop_id=True,na='null'))
     native_temp=None
-    if len(frame) and native not in ('EPSG:4326','epsg:4326'):
-        native_temp=store.root/'layers'/f'native-{uuid.uuid4().hex}.gpkg'
-        frame.to_file(native_temp,driver='GPKG',engine='pyogrio')
-    meta=store.add_layer(name,data,source=source,provenance={**provenance,'native_crs':native,
-             'validation':{'geometry_valid':True,'feature_count':len(frame),'crs_known':True}},style=style)
-    if native_temp:
-        target=store.root/'layers'/f"{meta['id']}.gpkg"
-        native_temp.replace(target)
-    return meta
+    try:
+        if CRS(frame.crs)!=CRS.from_epsg(4326):
+            native_temp=store.root/'layers'/f'native-{uuid.uuid4().hex}.gpkg'
+            frame.to_file(native_temp,driver='GPKG',engine='pyogrio')
+        return store.add_layer(name,data,source=source,provenance={**provenance,'native_crs':native,
+                 'validation':{'geometry_valid':True,'feature_count':len(frame),'crs_known':True}},
+                 style=style,native_file=native_temp)
+    finally:
+        if native_temp:native_temp.unlink(missing_ok=True)
+
+
+def vector_path(store,layer_id):
+    native=store.root/'layers'/f'{layer_id}.gpkg'
+    return native if native.is_file() else native.with_suffix('.geojson')
+
+
+def data_crs(store,layer):
+    """CRS of the actual file handed to the native engine."""
+    if layer.get('kind')=='raster':
+        with rasterio.open(raster_path(store,layer['id'])) as src:
+            return CRS.from_user_input(src.crs)
+    path=vector_path(store,layer['id'])
+    if path.suffix=='.geojson' and layer['count']==0 and path.is_file():
+        # Empty display collections have no provider schema; Store writes them in WGS84.
+        return CRS.from_epsg(4326)
+    return CRS.from_user_input(pyogrio.read_info(path)['crs'])
 
 
 def frame(store, layer_id):
@@ -237,7 +261,7 @@ def raster_path(store,layer_id):
     return store.root/'layers'/f'{layer_id}.tif'
 
 
-def raster_preview(store,layer_id,max_size=1200):
+def raster_preview(store,layer_id,max_size=1200,*,color=None):
     with rasterio.open(raster_path(store,layer_id)) as src, WarpedVRT(src,crs='EPSG:3857') as vrt:
         ratio=min(1,max_size/max(vrt.width,vrt.height));h=max(1,int(vrt.height*ratio));w=max(1,int(vrt.width*ratio))
         arr=vrt.read(1,out_shape=(h,w),masked=True).astype('float32')
@@ -245,7 +269,7 @@ def raster_preview(store,layer_id,max_size=1200):
         lo,hi=np.percentile(v,[2,98]) if v.size else (0,1)
         scaled=np.clip((arr.filled(lo)-lo)/max(hi-lo,1e-12),0,1)
         from matplotlib.colors import LinearSegmentedColormap
-        color=store.get_layer(layer_id)['style'].get('color','#3c83b7')
+        color=color or store.get_layer(layer_id)['style'].get('color','#3c83b7')
         cmap=LinearSegmentedColormap.from_list('raster',['#f0f6fa',color])
         rgba=(cmap(scaled)*255).astype('uint8');rgba[:,:,3]=np.where(np.ma.getmaskarray(arr),0,255)
         color_names=[x.name for x in src.colorinterp]
@@ -262,19 +286,36 @@ def raster_preview(store,layer_id,max_size=1200):
 
 def export_vector(store,layer_id,fmt,target_crs=None):
     formats={'gpkg':('GPKG','.gpkg'),'shp':('ESRI Shapefile','.shp'),'kml':('KML','.kml'),'gml':('GML','.gml'),'fgb':('FlatGeobuf','.fgb'),'parquet':(None,'.parquet'),'dxf':('DXF','.dxf')}
+    if fmt in ('csv','geojson'):
+        if target_crs and (fmt=='csv' or CRS(target_crs)!=CRS.from_epsg(4326)):
+            raise ValueError('CSV 是属性表，GeoJSON 使用 WGS84。需要导出投影几何时请选择 GeoPackage 等空间格式。')
+        folder=store.root/'exports'/uuid.uuid4().hex
+        folder.mkdir(parents=True)
+        path=folder/('result.'+fmt)
+        if fmt=='geojson':
+            store.get_layer(layer_id)
+            shutil.copyfile(store.root/'layers'/(layer_id+'.geojson'),path)
+        else:
+            features=store.data(layer_id)['features']
+            fields=sorted({key for feature in features for key in feature['properties']})
+            with path.open('w',encoding='utf-8-sig',newline='') as stream:
+                writer=csv.DictWriter(stream,fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(feature['properties'] for feature in features)
+        return path
     if fmt not in formats:
         raise ValueError('不支持该矢量导出格式。')
-    gdf=frame(store,layer_id)
-    native=store.root/'layers'/f'{layer_id}.gpkg'
-    if fmt=='gpkg' and not target_crs and native.exists():return native
-    target_crs=target_crs or store.get_layer(layer_id).get('provenance',{}).get('native_crs')
-    if target_crs:
-        gdf=gdf.to_crs(target_crs)
     driver,ext=formats[fmt]
     if driver and 'w' not in pyogrio.list_drivers().get(driver,''):
         raise ValueError(f'当前 GDAL 不支持写入 {driver}。')
     folder=store.root/'exports'/uuid.uuid4().hex;folder.mkdir(parents=True)
     path=folder/('result'+ext)
+    native=vector_path(store,layer_id)
+    if fmt=='gpkg' and not target_crs and native.suffix=='.gpkg':
+        shutil.copyfile(native,path)
+        return path
+    gdf=frame(store,layer_id) if native.suffix=='.geojson' else gpd.read_file(native,engine='pyogrio')
+    if target_crs:gdf=gdf.to_crs(target_crs)
     if fmt=='parquet':
         gdf.to_parquet(path)
     else:

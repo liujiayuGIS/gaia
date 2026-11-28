@@ -4,7 +4,8 @@ export function readToolSteps(record){
  for(const event of record?.events||[]){
   const data=event.data;
   if(event.type==='tool_started'){
-   const step={id:event.seq,stepId:data.step_id,name:data.name,args:data.arguments,status:record.status==='waiting_approval'?'waiting_approval':['running','queued'].includes(record.status)?'running':'interrupted'};
+   const status=['waiting_approval','waiting_input'].includes(record.status)?record.status:['running','queued'].includes(record.status)?'running':'interrupted';
+   const step={id:event.seq,stepId:data.step_id,name:data.name,args:data.arguments,status};
    steps.push(step);pending.push(step);
   }else if(event.type==='tool_completed'){
    let index=pending.findLastIndex(step=>data.step_id?step.stepId===data.step_id:step.name===data.name);

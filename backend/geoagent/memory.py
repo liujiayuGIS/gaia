@@ -118,14 +118,17 @@ class Memory:
 
     def context(self,run):
         catalog=self.catalog()
-        history=[]
+        history=[];maps=[]
         for old in reversed(self.store.runs(run.get('session_id',''),12)):
             if old['id']==run['id'] or old['status'] not in ('completed','needs_attention','failed','cancelled'):continue
             history.extend([{'role':'user','content':old['message_input'][:4000]},
                             {'role':'assistant','content':old.get('message','')[:6000]}])
+            maps.extend({'id':item['id'],'name':item['name'],'format':item['format'],'run_id':old['id']}
+                        for item in old.get('validation',{}).get('delivery',{}).get('files',[]) if item.get('role')=='map' and item.get('accepted',True))
         return history[-12:],{'preferences':self.preferences(),
             'project_layers':[{**x['summary'],'id':x['id'],'content_hash':x['content_hash'],'stale':x['stale']} for x in catalog[:150]],
             'selected_layers':run.get('selected_layers',[]),'map':self.store.setting('map_state',{}),
+            'recent_map_exports':maps[-8:],
             'plan':self.store.setting('plan:'+run['id'],{}),
             'knowledge':self.search(run['message_input'],limit=3)}
 

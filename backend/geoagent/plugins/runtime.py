@@ -39,15 +39,15 @@ def job_folder(store):
     return path.resolve()
 
 
-def copy_inputs(store, bindings, job):
-    from ..formats import raster_path
+def copy_inputs(store, bindings, job, *, snapshot=None):
+    from ..formats import raster_path,vector_path
     paths={};metadata={}
     for alias, layer_id in bindings.items():
-        layer=store.get_layer(layer_id)
-        if layer.get('kind')=='raster':source=raster_path(store,layer_id)
+        layer=snapshot[layer_id] if snapshot is not None else store.get_layer(layer_id)
+        if layer.get('kind')=='raster':
+            source=store.root/'layers'/f'{layer_id}.tif' if snapshot is not None else raster_path(store,layer_id)
         else:
-            native=store.root/'layers'/f'{layer_id}.gpkg'
-            source=native if native.exists() else store.root/'layers'/f'{layer_id}.geojson'
+            source=vector_path(store,layer_id)
         target=job/'inputs'/(layer_id+source.suffix)
         shutil.copy2(source,target)
         paths[alias]=str(target);metadata[alias]=layer
@@ -131,6 +131,7 @@ def publish(store, payload, run_id, plugin_id, inputs, extra=None):
     provenance={'run_id':run_id,'plugin':plugin_id,'input_layers':list(inputs.values()),
         'input_sha256':[store.get_layer(x)['sha256'] for x in inputs.values()],**(extra or {})}
     for output in payload.get('outputs',[]):
+        layer_id=None
         path=Path(output['path']).resolve()
         if not path.is_file() or path.is_symlink():raise ValueError('插件返回了不存在的输出或符号链接。')
         jobs=(store.root/'jobs').resolve()
@@ -143,12 +144,14 @@ def publish(store, payload, run_id, plugin_id, inputs, extra=None):
                 layer=store.patch_layer(layer['id'],{'source':'analysis','name':output.get('name',path.stem),
                     'provenance':{**layer.get('provenance',{}),**provenance}})
                 layers.append(layer)
+                layer_id=layer['id']
             except ValueError:
                 # A file remains downloadable if the 2D preview cannot represent its native data.
                 if not output.get('allow_file_only'):raise
         export_id=uuid.uuid4().hex
         item={'id':export_id,'name':output.get('name',path.stem)+path.suffix,'path':str(path.relative_to(store.root.resolve())),
-              'created_at':now(),'run_id':run_id,'format':path.suffix[1:],'plugin':plugin_id,'url':f'/api/exports/{export_id}/download'}
+              'created_at':now(),'run_id':run_id,'format':path.suffix[1:],'role':'analysis_output','source_layer_id':layer_id,
+              'plugin':plugin_id,'url':f'/api/exports/{export_id}/download'}
         store.put_object('exports',export_id,item);artifacts.append(item)
     answer={'layers':[{'layer_id':x['id'],'name':x['name'],'count':x['count']} for x in layers],
         'artifacts':artifacts,'scalars':payload.get('scalars',{}),'plugin':plugin_id,

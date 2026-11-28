@@ -163,7 +163,8 @@ def render(store,cfg,layers,fmt,dpi):
     crs=CRS.from_user_input(cfg.map_crs or (focus['crs'] if focus.get('kind')=='raster' else frame(store,focus['id']).estimate_utm_crs()))
     if not crs.is_projected or not all(abs(a.unit_conversion_factor-1)<1e-8 for a in crs.axis_info):
         raise ValueError('专业模板需要以米为单位的投影坐标系。')
-    dimensions={'A4':(11.69,8.27),'A3':(16.54,11.69)}[cfg.paper]
+    from .layout_spec import page_size
+    dimensions=tuple(mm/25.4 for mm in page_size(cfg.model_dump()))
     with LOCK:
         fig=plt.figure(figsize=dimensions,facecolor='#fffefa')
         ax=fig.add_axes([.075,.16,.655,.65]);ax.set_facecolor('#e4edf2' if cfg.template=='choropleth' else '#edf3f1')
